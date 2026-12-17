@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+idrive.zip
+box/__MACOSX/
+._*
+.DS_Store
+Thumbs.db

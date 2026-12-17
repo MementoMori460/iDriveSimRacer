@@ -99,7 +99,7 @@ public:
 
   void setCursor(uint8_t col, uint8_t row) {
     int row_offsets[] = {0x00, 0x40, 0x14, 0x54};
-    if (row > _rows) {
+    if (row >= _rows) {
       row = _rows - 1;
     }
     command(LCD_SETDDRAMADDR | (col + row_offsets[row]));

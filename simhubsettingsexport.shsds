@@ -1,0 +1,44 @@
+{
+  "AutomaticReconnect": false,
+  "SerialPortName": null,
+  "StartupDelayMs": 0,
+  "IsConnecting": false,
+  "IsEnabled": false,
+  "LogIncomingData": false,
+  "IsConnected": false,
+  "BaudRate": 115200,
+  "DtrEnable": true,
+  "RtsEnable": true,
+  "EditorExpanded": true,
+  "Name": "Custom Serial device",
+  "Description": "Serial device",
+  "LastErrorDate": "2026-12-17T23:30:38.5712635+03:00",
+  "LastErrorMessage": null,
+  "IsFreezed": false,
+  "SettingsBuilder": {
+    "Settings": [],
+    "IsEditMode": false,
+    "Prefix": null
+  },
+  "OnConnectMessage": {
+    "JSExt": 0,
+    "Interpreter": 1,
+    "Expression": "return \"$HELLO\\n\";"
+  },
+  "OnDisconnectMessage": {
+    "JSExt": 0,
+    "Interpreter": 1,
+    "Expression": "return \"$BYE\\n\";"
+  },
+  "UpdateMessages": [
+    {
+      "Message": {
+        "JSExt": 0,
+        "Interpreter": 1,
+        "Expression": "/* G:Gear|S:Speed|C:Current|L:Last|BS:Best|D:Delta|T:TC|F:Bias|M:Map|A:ABS|LP:Lap|R:RPM|MR:MaxRPM|P:Pit|GR:GameRunning */\r\n\r\nfunction n(p, dec) {\r\n    try {\r\n        var v = $prop(p);\r\n        if (v == null || v === \"\" || v === \"N/A\") return \"0\";\r\n        var num = Number(v);\r\n        if (isNaN(num)) return \"0\";\r\n        return num.toFixed(dec);\r\n    } catch (e) { return \"0\"; }\r\n}\r\n\r\nfunction t(p) {\r\n    try {\r\n        var v = $prop(p);\r\n        if (v == null || v === \"\" || v === \"N/A\") return \"0:00.000\";\r\n        if (typeof v === 'string') return v;\r\n        return format(v, 'm\\\\:ss\\\\.fff');\r\n    } catch (e) { return \"0:00.000\"; }\r\n}\r\n\r\nvar gear = $prop('Gear');\r\nif (gear == null || gear == '') gear = 'N';\r\nif (gear == '0' || gear === 0) gear = 'N';\r\nif (gear == '-1' || gear === -1) gear = 'R';\r\n\r\nvar spd = n('SpeedKmh', 0);\r\nvar curTime = t('CurrentLapTime');\r\nvar lastTime = t('LastLapTime');\r\nvar bestTime = t('BestLapTime');\r\nvar delta = n('DeltaToSessionBest', 2);\r\nvar tc = n('TCLevel', 0);\r\nvar abs = n('ABSLevel', 0);\r\nvar bias = n('BrakeBias', 1);\r\nvar map = n('EngineMap', 0);\r\nvar lap = $prop('CurrentLap') || \"1\";\r\nvar rpm = n('Rpms', 0);\r\nvar mRpm = n('MaxRpm', 0);\r\nvar pit = $prop('PitLimiterOn') ? \"1\" : \"0\";\r\n\r\n// Detect if game is actually running\r\nvar gameRunning = $prop('DataCorePlugin.GameRunning') ? \"1\" : \"0\";\r\n\r\nvar parts = [\r\n    \"G:\" + gear, \"S:\" + spd, \"C:\" + curTime, \"L:\" + lastTime, \"BS:\" + bestTime, \"D:\" + delta,\r\n    \"T:\" + tc, \"F:\" + bias, \"M:\" + map, \"A:\" + abs, \"LP:\" + lap, \"R:\" + rpm, \"MR:\" + mRpm, \"P:\" + pit,\r\n    \"GR:\" + gameRunning\r\n];\r\nreturn \"|\" + parts.join(\"|\") + \"\\n\";\r\n"
+      },
+      "IsEnabled": true,
+      "MaximumFrequency": 60
+    }
+  ]
+}

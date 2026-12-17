@@ -1,11 +1,17 @@
 #include "LiquidCrystal_Soft.h"
+#include "HIDGamepad.h"
+#include "HIDMedia.h"
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <Keyboard.h>
 #include <SPI.h>
+#include <avr/pgmspace.h>
 #include <mcp_can.h>
+#include <stdlib.h>
+#include <string.h>
 
 // -----------------------------------------------------------
-// SETTINGS
+// HARDWARE SETTINGS
 // -----------------------------------------------------------
 #define SDA_PIN 4
 #define SCL_PIN 5
@@ -14,201 +20,1599 @@ const int SPI_CS_PIN = 9;
 
 LiquidCrystal_Soft lcd(I2C_ADDR, SDA_PIN, SCL_PIN);
 MCP_CAN CAN0(SPI_CS_PIN);
+HIDGamepad_ Gamepad;
+HIDMedia_ Media;
+
+// -----------------------------------------------------------
+// ACTION BINDING & EEPROM CONFIGURATION
+// -----------------------------------------------------------
+#define NUM_SLOTS 30
+#define CONFIG_MAGIC 0x49445232UL // "IDR2"
+#define CONFIG_VERSION 8
+#define NUM_CUSTOM_MSGS 5
+
+enum ActionType : uint8_t {
+  ACT_NONE = 0,
+  ACT_KEY = 1,
+  ACT_GAMEPAD = 2,
+  ACT_INTERNAL = 3
+};
+
+enum ModifierMask : uint8_t {
+  MOD_CTRL = 0x01,
+  MOD_SHIFT = 0x02,
+  MOD_ALT = 0x04,
+  MOD_GUI = 0x08
+};
+
+enum BindingFlags : uint8_t {
+  FLAG_HOLD = 0x01
+};
+
+enum InternalAction : uint8_t {
+  INT_NONE = 0,
+  INT_PAGE_NEXT = 1,
+  INT_PAGE_PREV = 2,
+  INT_MODE_NEXT = 3,
+  INT_SELECT_FFB = 4,
+  INT_SELECT_ABS = 5,
+  INT_SELECT_TC = 6,
+  INT_SELECT_BIAS = 7,
+  INT_SELECT_MAP = 8,
+  INT_CYCLE_MODE = 9,
+  INT_SELECT_PITFLASH = 10
+};
+
+enum OperatingMode : uint8_t {
+  MODE_WINDOWS = 0,
+  MODE_SETUP = 1,
+  MODE_DRIVE = 2
+};
+
+enum SlotIndex : uint8_t {
+  SLOT_DRV_UP = 0,
+  SLOT_DRV_DOWN = 1,
+  SLOT_DRV_LEFT = 2,
+  SLOT_DRV_RIGHT = 3,
+  SLOT_DRV_CLICK = 4,
+  SLOT_DRV_ROT_CW = 5,
+  SLOT_DRV_ROT_CCW = 6,
+  SLOT_SET_UP = 7,
+  SLOT_SET_DOWN = 8,
+  SLOT_SET_LEFT = 9,
+  SLOT_SET_RIGHT = 10,
+  SLOT_SET_CLICK = 11,
+  SLOT_SET_FFB_INC = 12,
+  SLOT_SET_FFB_DEC = 13,
+  SLOT_SET_ABS_INC = 14,
+  SLOT_SET_ABS_DEC = 15,
+  SLOT_SET_TC_INC = 16,
+  SLOT_SET_TC_DEC = 17,
+  SLOT_SET_BIAS_INC = 18,
+  SLOT_SET_BIAS_DEC = 19,
+  SLOT_SET_MAP_INC = 20,
+  SLOT_SET_MAP_DEC = 21,
+  SLOT_BTN_MENU = 22,
+  SLOT_BTN_MEDIA = 23,
+  SLOT_BTN_TEL = 24,
+  SLOT_BTN_RADIO = 25,
+  SLOT_BTN_NAV_SHORT = 26,
+  SLOT_BTN_NAV_LONG = 27,
+  SLOT_BTN_OPTION = 28,
+  SLOT_BTN_BACK = 29
+};
+
+struct ActionBinding {
+  uint8_t type;
+  uint8_t modifiers;
+  uint8_t code;
+  uint8_t flags;
+  char label[10];
+};
+
+struct ConfigHeader {
+  uint32_t magic;
+  uint8_t version;
+  uint8_t count;
+  uint16_t checksum;
+};
+
+struct ExtraSettings {
+  uint16_t pitFlashMs; // 0 = off (solid light), 40..1000 = half-period ms
+  uint8_t idleSleep;   // 1 = turn off LCD backlight when SimHub is disconnected
+  uint8_t idleMedia;   // 1 = Volume/Media control when SimHub is disconnected
+};
+
+enum CustomMsgId : uint8_t {
+  MSG_BOOT = 0,
+  MSG_HELLO = 1,
+  MSG_BYE = 2,
+  MSG_READY = 3,
+  MSG_WAIT = 4
+};
+
+struct CustomMsg {
+  char l1[17];
+  char l2[17];
+};
+
+const CustomMsg DEFAULT_MSGS[NUM_CUSTOM_MSGS] PROGMEM = {
+    {"iDrive Pro V2", "OPTION: Mode"},       // 0: Boot
+    {"SIMHUB CONNECTED", "READY TO RACE"},   // 1: SimHub Connect ($HELLO)
+    {"SIMHUB CLOSED", "SEE YOU SOON"},       // 2: SimHub Disconnect ($BYE)
+    {" READY TO RACE  ", ""},                // 3: Ready To Race (GR=0)
+    {" WAITING SIMHUB ", ""}                 // 4: Waiting SimHub
+};
+
+const ActionBinding DEFAULT_BINDINGS[NUM_SLOTS] PROGMEM = {
+    {ACT_KEY, 0, ' ', 0, "GEAR +"},                   // 0: Drive Stick Up
+    {ACT_KEY, 0, KEY_LEFT_ALT, 0, "GEAR -"},          // 1: Drive Stick Down
+    {ACT_KEY, 0, 'h', FLAG_HOLD, "HANDBRAKE"},        // 2: Drive Stick Left
+    {ACT_KEY, 0, 'c', FLAG_HOLD, "CLUTCH"},           // 3: Drive Stick Right
+    {ACT_KEY, 0, 'k', 0, "HORN"},                     // 4: Drive Stick Click
+    {ACT_INTERNAL, 0, INT_PAGE_NEXT, 0, ""},          // 5: Drive Rotary CW
+    {ACT_INTERNAL, 0, INT_PAGE_PREV, 0, ""},          // 6: Drive Rotary CCW
+    {ACT_KEY, 0, KEY_UP_ARROW, 0, ""},                // 7: Setup Stick Up
+    {ACT_KEY, 0, KEY_DOWN_ARROW, 0, ""},              // 8: Setup Stick Down
+    {ACT_KEY, 0, KEY_LEFT_ARROW, 0, ""},              // 9: Setup Stick Left
+    {ACT_KEY, 0, KEY_RIGHT_ARROW, 0, ""},             // 10: Setup Stick Right
+    {ACT_INTERNAL, 0, INT_MODE_NEXT, 0, ""},          // 11: Setup Stick Click
+    {ACT_KEY, 0, KEY_KP_PLUS, 0, ""},                 // 12: Setup FFB +
+    {ACT_KEY, 0, KEY_KP_MINUS, 0, ""},                // 13: Setup FFB -
+    {ACT_KEY, MOD_SHIFT, 'a', 0, ""},                 // 14: Setup ABS +
+    {ACT_KEY, MOD_CTRL, 'a', 0, ""},                  // 15: Setup ABS -
+    {ACT_KEY, MOD_SHIFT, 't', 0, ""},                 // 16: Setup TC +
+    {ACT_KEY, MOD_CTRL, 't', 0, ""},                  // 17: Setup TC -
+    {ACT_KEY, MOD_SHIFT, 'b', 0, ""},                 // 18: Setup Bias +
+    {ACT_KEY, MOD_CTRL, 'b', 0, ""},                  // 19: Setup Bias -
+    {ACT_KEY, MOD_SHIFT, 'e', 0, ""},                 // 20: Setup Map +
+    {ACT_KEY, MOD_CTRL, 'e', 0, ""},                  // 21: Setup Map -
+    {ACT_INTERNAL, 0, INT_SELECT_FFB, 0, ""},         // 22: Button MENU
+    {ACT_INTERNAL, 0, INT_SELECT_ABS, 0, ""},         // 23: Button MEDIA
+    {ACT_INTERNAL, 0, INT_SELECT_TC, 0, ""},          // 24: Button TEL
+    {ACT_INTERNAL, 0, INT_SELECT_BIAS, 0, ""},        // 25: Button RADIO
+    {ACT_INTERNAL, 0, INT_SELECT_MAP, 0, ""},         // 26: Button NAV Short
+    {ACT_KEY, MOD_SHIFT, 'i', 0, "IGNITION"},         // 27: Button NAV Long
+    {ACT_INTERNAL, 0, INT_CYCLE_MODE, 0, ""},         // 28: Button OPTION
+    {ACT_KEY, 0, KEY_ESC, FLAG_HOLD, "PAUSE"}         // 29: Button BACK
+};
+
+ActionBinding bindings[NUM_SLOTS];
+ExtraSettings extraSettings = {300, 1, 1};
+
+const uint16_t PIT_FLASH_STEPS[] PROGMEM = {
+    0, 40, 60, 80, 100, 120, 140, 160, 180, 200, 250, 300, 350, 400, 500, 600, 750, 1000};
+const uint8_t PIT_FLASH_STEP_COUNT =
+    sizeof(PIT_FLASH_STEPS) / sizeof(PIT_FLASH_STEPS[0]);
+
+// -----------------------------------------------------------
+// STATE & TELEMETRY VARIABLES (FIXED BUFFERS)
+// -----------------------------------------------------------
+const unsigned long TELEMETRY_TIMEOUT_MS = 3000UL;
+const unsigned long HOLD_THRESHOLD_MS = 600UL;
+const unsigned long DEFAULT_TAP_MS = 45UL;
 
 unsigned long lastKeepAlive = 0;
-long lastRotaryValue = -1;
+unsigned long lastTelemetryReceived = 0;
+bool isSimHubConnected = false;
+bool isGameRunning = false;
 
-// --- TELEMETRY VARIABLES ---
-String gameGear = "-";
-String gameSpd = "0";
-String lapCur = "-:--.--";
-String lapLast = "-:--.--";
-String lapBest = "-:--.--";
-String lapDelta = "+0.00";
-String gameTC = "-";
-String gameBias = "-";
-String gameLap = "-";
-String gameABS = "-";
-String gameMap = "-";
+uint16_t lastRotaryValue = 0;
+bool rotaryInitialized = false;
 
-// RPM & PIT Logic
+// Telemetry strings
+char gameGear[4] = "-";
+char gameSpd[6] = "0";
+char lapCur[12] = "-:--.--";
+char lapLast[12] = "-:--.--";
+char lapBest[12] = "-:--.--";
+char lapDelta[10] = "+0.00";
+char gameTC[4] = "-";
+char gameBias[6] = "-";
+char gameLap[6] = "-";
+char gameABS[4] = "-";
+char gameMap[4] = "-";
+
 int gameRPM = 0;
 int gameMaxRPM = 8000;
 int gamePit = 0;
-bool shiftLightState = false;
+
+// Backlight & animation state
+bool backlightOn = true;
 unsigned long lastFlashTime = 0;
+bool flashPhaseOn = true;
+unsigned long modeBlinkUntil = 0;
+unsigned long pitFlashPreviewUntil = 0;
+unsigned long pitFlashSaveAt = 0;
+unsigned long wakeUntil = 0;
+bool mediaActive = false;
+unsigned long mediaReleaseAt = 0;
 
-// --- STATE MANAGEMENT ---
+// UI State
 int currentControlMode = 2; // Default TC
-
-// Race Mode State
-bool inRaceScreenMode = true; // DEFAULT: Start in Drive Mode
+uint8_t activeMode = MODE_DRIVE;
 int raceScreenPage = 0;
-
-// Message Overlay Timer
 unsigned long messageTimer = 0;
 unsigned long animationTimer = 0;
+bool animRight = true;
+char prevRow[2][17] = {"", ""};
 
-// Joystick Button Timing
-unsigned long joyPressTime = 0;
-unsigned long lastMenuCycle = 0; // GLOBAL DEBOUNCE
-bool joyHeld = false;
-bool joyPressed = false;
+// Input timing & hold tracking
+unsigned long lastMenuCycle = 0;
 
-// Button Hold Timing (For Ignition)
-unsigned long btnPressTime = 0;
+unsigned long navPressTime = 0;
+bool navPressed = false;
+bool navLongFired = false;
 
-// Stick Gear Latches
-bool gearUpLatched = false;
-bool gearDownLatched = false;
+byte stickLatchedDir = 0;
+int8_t heldStickSlot = -1;
+int8_t heldBtnSlot = -1;
+bool monitorEnabled = false;
 
-// Update LCD
-void updateLCD() {
-  if (millis() < messageTimer)
-    return;
+struct ActiveTap {
+  bool active;
+  uint8_t type;
+  uint8_t modifiers;
+  uint8_t code;
+  unsigned long releaseAt;
+};
+ActiveTap activeTaps[4];
 
-  lcd.clear();
+// Non-blocking Serial Line Buffer
+char serialBuf[192];
+uint8_t serialLen = 0;
+bool serialOverflow = false;
 
-  // 1. SETTINGS MODE (MFD)
-  if (!inRaceScreenMode) {
-    lcd.setCursor(0, 0);
+// CAN RX buffer
+long unsigned int rxId;
+unsigned char len = 0;
+unsigned char rxBuf[8];
 
-    if (currentControlMode == 0)
-      lcd.print("FFB GAIN");
-    else if (currentControlMode == 1)
-      lcd.print("ABS LEVEL");
-    else if (currentControlMode == 2)
-      lcd.print("TC LEVEL");
-    else if (currentControlMode == 3)
-      lcd.print("BRAKE BIAS");
-    else if (currentControlMode == 4)
-      lcd.print("ENGINE MAP");
+// -----------------------------------------------------------
+// EEPROM CONFIG HELPERS
+// -----------------------------------------------------------
+uint16_t sanitizePitFlashMs(long val) {
+  if (val <= 0)
+    return 0;
+  if (val < 40)
+    return 40;
+  if (val > 1000)
+    return 1000;
+  return (uint16_t)val;
+}
 
-    lcd.setCursor(0, 1);
-    lcd.print("T:");
-    lcd.print(gameTC);
-    lcd.print(" ");
-    lcd.print("A:");
-    lcd.print(gameABS);
-    lcd.print(" ");
-    lcd.print("M:");
-    lcd.print(gameMap);
-    lcd.print(" ");
-    lcd.print("B:");
-    lcd.print(gameBias);
-  }
-
-  // 2. DRIVE MODE (GEAR/INFO)
-  else {
-    // PIT LIMITER OVERRIDE
-    if (gamePit == 1) {
-      lcd.setCursor(0, 0);
-      lcd.print("!!! PIT LIMIT !!!");
-      lcd.setCursor(0, 1);
-      lcd.print("SPD: ");
-      lcd.print(gameSpd);
-      return; // Pit modundayken baska sey yazma
+uint16_t stepPitFlash(uint16_t cur, bool inc) {
+  if (inc) {
+    for (uint8_t i = 0; i < PIT_FLASH_STEP_COUNT; i++) {
+      uint16_t v = pgm_read_word(&PIT_FLASH_STEPS[i]);
+      if (v > cur)
+        return v;
     }
-
-    if (raceScreenPage == 0) { // MAIN
-      lcd.setCursor(0, 0);
-      lcd.print("SPD: ");
-      lcd.print(gameSpd);
-      lcd.print(" kmh");
-      lcd.setCursor(0, 1);
-      lcd.print("GEAR: ");
-      lcd.print(gameGear);
-      lcd.print("  LAP:");
-      lcd.print(gameLap);
-    } else if (raceScreenPage == 1) { // CURRENT
-      lcd.setCursor(0, 0);
-      lcd.print("CURRENT LAP:");
-      lcd.setCursor(0, 1);
-      lcd.print(lapCur);
-    } else if (raceScreenPage == 2) { // LAST
-      lcd.setCursor(0, 0);
-      lcd.print("LAST LAP:");
-      lcd.setCursor(0, 1);
-      lcd.print(lapLast);
-    } else if (raceScreenPage == 3) { // BEST
-      lcd.setCursor(0, 0);
-      lcd.print("BEST LAP:");
-      lcd.setCursor(0, 1);
-      lcd.print(lapBest);
-    } else if (raceScreenPage == 4) { // DELTA
-      lcd.setCursor(0, 0);
-      lcd.print("DELTA BEST:");
-      lcd.setCursor(0, 1);
-      lcd.print(lapDelta);
+    return 1000;
+  } else {
+    for (int8_t i = (int8_t)PIT_FLASH_STEP_COUNT - 1; i >= 0; i--) {
+      uint16_t v = pgm_read_word(&PIT_FLASH_STEPS[i]);
+      if (v < cur)
+        return v;
     }
+    return 0;
   }
 }
 
-// SimHub Parser
-void parseSerial() {
-  if (Serial.available() > 0) {
-    String input = Serial.readStringUntil('\n');
-    input.trim();
+uint16_t computeBindingsChecksum() {
+  uint16_t sum = 0x5A3C;
+  const uint8_t *raw = (const uint8_t *)bindings;
+  for (size_t i = 0; i < sizeof(bindings); i++) {
+    sum = (uint16_t)((sum << 1) | (sum >> 15));
+    sum ^= raw[i];
+    sum += (uint16_t)(raw[i] + i);
+  }
+  return sum;
+}
 
-    int idx;
-    if ((idx = input.indexOf("G:")) != -1)
-      gameGear = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("S:")) != -1)
-      gameSpd = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("C:")) != -1)
-      lapCur = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("L:")) != -1)
-      lapLast = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("BS:")) != -1)
-      lapBest = input.substring(idx + 3, input.indexOf('|', idx));
-    if ((idx = input.indexOf("D:")) != -1)
-      lapDelta = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("T:")) != -1)
-      gameTC = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("F:")) != -1)
-      gameBias = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("M:")) != -1)
-      gameMap = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("A:")) != -1)
-      gameABS = input.substring(idx + 2, input.indexOf('|', idx));
-    if ((idx = input.indexOf("LP:")) != -1)
-      gameLap = input.substring(idx + 3, input.indexOf('|', idx));
+uint16_t computeChecksumWithExtra(size_t extraBytes) {
+  uint16_t sum = computeBindingsChecksum();
+  const uint8_t *ext = (const uint8_t *)&extraSettings;
+  for (size_t i = 0; i < extraBytes; i++) {
+    sum = (uint16_t)((sum << 1) | (sum >> 15));
+    sum ^= ext[i];
+    sum += (uint16_t)(ext[i] + sizeof(bindings) + i);
+  }
+  return sum;
+}
 
-    // PREMIUM FEATURES PARSING
-    if ((idx = input.indexOf("R:")) != -1)
-      gameRPM = input.substring(idx + 2, input.indexOf('|', idx)).toInt();
-    if ((idx = input.indexOf("MR:")) != -1)
-      gameMaxRPM = input.substring(idx + 3, input.indexOf('|', idx)).toInt();
-    if ((idx = input.indexOf("P:")) != -1)
-      gamePit = input.substring(idx + 2).toInt();
+int msgEepromAddr(uint8_t id) {
+  return (int)(sizeof(ConfigHeader) + sizeof(bindings) + sizeof(ExtraSettings) +
+               (size_t)id * sizeof(CustomMsg));
+}
 
-    // Refresh Logic
-    if (inRaceScreenMode) {
-      static unsigned long lastRefresh = 0;
-      if (millis() - lastRefresh > 200) {
-        updateLCD();
-        lastRefresh = millis();
+void readCustomMsg(uint8_t id, CustomMsg &out) {
+  if (id >= NUM_CUSTOM_MSGS) {
+    memset(&out, 0, sizeof(CustomMsg));
+    return;
+  }
+  EEPROM.get(msgEepromAddr(id), out);
+  out.l1[16] = '\0';
+  out.l2[16] = '\0';
+}
+
+void writeDefaultMsgsToEEPROM() {
+  for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
+    CustomMsg m;
+    memcpy_P(&m, &DEFAULT_MSGS[i], sizeof(CustomMsg));
+    m.l1[16] = '\0';
+    m.l2[16] = '\0';
+    EEPROM.put(msgEepromAddr(i), m);
+  }
+}
+
+uint16_t computeFullChecksum(size_t extraBytes, int msgBaseAddr) {
+  uint16_t sum = computeChecksumWithExtra(extraBytes);
+  size_t baseOffset = sizeof(bindings) + extraBytes;
+  for (uint8_t idx = 0; idx < NUM_CUSTOM_MSGS; idx++) {
+    CustomMsg m;
+    EEPROM.get(msgBaseAddr + (int)((size_t)idx * sizeof(CustomMsg)), m);
+    m.l1[16] = '\0';
+    m.l2[16] = '\0';
+    const uint8_t *raw = (const uint8_t *)&m;
+    for (size_t i = 0; i < sizeof(CustomMsg); i++) {
+      sum = (uint16_t)((sum << 1) | (sum >> 15));
+      sum ^= raw[i];
+      sum += (uint16_t)(raw[i] + baseOffset + idx * sizeof(CustomMsg) + i);
+    }
+  }
+  return sum;
+}
+
+void loadDefaultConfig() {
+  for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+    memcpy_P(&bindings[i], &DEFAULT_BINDINGS[i], sizeof(ActionBinding));
+    bindings[i].label[9] = '\0';
+  }
+  extraSettings.pitFlashMs = 300;
+  extraSettings.idleSleep = 1;
+  extraSettings.idleMedia = 1;
+}
+
+void saveConfig() {
+  ConfigHeader hdr;
+  hdr.magic = CONFIG_MAGIC;
+  hdr.version = CONFIG_VERSION;
+  hdr.count = NUM_SLOTS;
+  hdr.checksum = computeFullChecksum(sizeof(ExtraSettings), msgEepromAddr(0));
+  EEPROM.put(0, hdr);
+  EEPROM.put((int)sizeof(ConfigHeader), bindings);
+  EEPROM.put((int)(sizeof(ConfigHeader) + sizeof(bindings)), extraSettings);
+}
+
+void loadConfig() {
+  ConfigHeader hdr;
+  EEPROM.get(0, hdr);
+  if (hdr.magic == CONFIG_MAGIC && hdr.count == NUM_SLOTS) {
+    if (hdr.version == CONFIG_VERSION) {
+      EEPROM.get((int)sizeof(ConfigHeader), bindings);
+      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), extraSettings);
+      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+        bindings[i].label[9] = '\0';
+      }
+      if (computeFullChecksum(sizeof(ExtraSettings), msgEepromAddr(0)) ==
+          hdr.checksum) {
+        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
+        extraSettings.idleSleep = extraSettings.idleSleep ? 1 : 0;
+        extraSettings.idleMedia = extraSettings.idleMedia ? 1 : 0;
+        return;
+      }
+    } else if (hdr.version == 7) {
+      EEPROM.get((int)sizeof(ConfigHeader), bindings);
+      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), extraSettings);
+      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+        bindings[i].label[9] = '\0';
+      }
+      if (computeFullChecksum(sizeof(ExtraSettings), msgEepromAddr(0)) ==
+          hdr.checksum) {
+        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
+        extraSettings.idleSleep = extraSettings.idleSleep ? 1 : 0;
+        extraSettings.idleMedia = extraSettings.idleMedia ? 1 : 0;
+        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
+                 sizeof(ActionBinding));
+        bindings[SLOT_BTN_OPTION].label[9] = '\0';
+        saveConfig();
+        return;
+      }
+    } else if (hdr.version == 6) {
+      EEPROM.get((int)sizeof(ConfigHeader), bindings);
+      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+        bindings[i].label[9] = '\0';
+      }
+      struct OldExtraV6 {
+        uint16_t pitFlashMs;
+        uint8_t idleSleep;
+      } oldExt;
+      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldExt);
+      extraSettings.pitFlashMs = oldExt.pitFlashMs;
+      extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
+      extraSettings.idleMedia = 1;
+      int oldMsgBase =
+          (int)(sizeof(ConfigHeader) + sizeof(bindings) + sizeof(OldExtraV6));
+      if (computeFullChecksum(sizeof(OldExtraV6), oldMsgBase) == hdr.checksum) {
+        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
+        CustomMsg tmpMsgs[NUM_CUSTOM_MSGS];
+        for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
+          EEPROM.get(oldMsgBase + (int)((size_t)i * sizeof(CustomMsg)), tmpMsgs[i]);
+          tmpMsgs[i].l1[16] = '\0';
+          tmpMsgs[i].l2[16] = '\0';
+        }
+        for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
+          EEPROM.put(msgEepromAddr(i), tmpMsgs[i]);
+        }
+        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
+                 sizeof(ActionBinding));
+        bindings[SLOT_BTN_OPTION].label[9] = '\0';
+        saveConfig();
+        return;
+      }
+    } else if (hdr.version == 5) {
+      EEPROM.get((int)sizeof(ConfigHeader), bindings);
+      struct OldExtraV5 {
+        uint16_t pitFlashMs;
+        uint8_t idleSleep;
+      } oldExt;
+      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldExt);
+      extraSettings.pitFlashMs = oldExt.pitFlashMs;
+      extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
+      extraSettings.idleMedia = 1;
+      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+        bindings[i].label[9] = '\0';
+      }
+      if (computeChecksumWithExtra(sizeof(OldExtraV5)) == hdr.checksum) {
+        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
+        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
+                 sizeof(ActionBinding));
+        bindings[SLOT_BTN_OPTION].label[9] = '\0';
+        writeDefaultMsgsToEEPROM();
+        saveConfig();
+        return;
+      }
+    } else if (hdr.version == 4) {
+      EEPROM.get((int)sizeof(ConfigHeader), bindings);
+      uint16_t oldPitFlash = 80;
+      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldPitFlash);
+      extraSettings.pitFlashMs = oldPitFlash;
+      extraSettings.idleSleep = 1;
+      extraSettings.idleMedia = 1;
+      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+        bindings[i].label[9] = '\0';
+      }
+      if (computeChecksumWithExtra(sizeof(uint16_t)) == hdr.checksum) {
+        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
+        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
+                 sizeof(ActionBinding));
+        bindings[SLOT_BTN_OPTION].label[9] = '\0';
+        writeDefaultMsgsToEEPROM();
+        saveConfig();
+        return;
+      }
+    } else if (hdr.version == 3 || hdr.version == 2) {
+      EEPROM.get((int)sizeof(ConfigHeader), bindings);
+      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+        bindings[i].label[9] = '\0';
+      }
+      if (computeBindingsChecksum() == hdr.checksum) {
+        if (hdr.version == 2) {
+          bindings[SLOT_BTN_BACK].flags |= FLAG_HOLD;
+        }
+        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
+                 sizeof(ActionBinding));
+        bindings[SLOT_BTN_OPTION].label[9] = '\0';
+        extraSettings.pitFlashMs = 80;
+        extraSettings.idleSleep = 1;
+        extraSettings.idleMedia = 1;
+        writeDefaultMsgsToEEPROM();
+        saveConfig();
+        return;
+      }
+    }
+  }
+  loadDefaultConfig();
+  writeDefaultMsgsToEEPROM();
+  saveConfig();
+}
+
+// -----------------------------------------------------------
+// LCD RENDERING (EXACT 16x2 DIFFING, ZERO FLICKER)
+// -----------------------------------------------------------
+void writeLCDRow(uint8_t row, const char *text) {
+  if (row >= 2)
+    return;
+  char padded[17];
+  uint8_t i = 0;
+  if (text != NULL) {
+    while (i < 16 && text[i] != '\0') {
+      char ch = text[i];
+      if (ch < 32 || ch > 126)
+        ch = ' ';
+      padded[i++] = ch;
+    }
+  }
+  while (i < 16) {
+    padded[i++] = ' ';
+  }
+  padded[16] = '\0';
+
+  if (strncmp(padded, prevRow[row], 16) != 0) {
+    lcd.setCursor(0, row);
+    lcd.print(padded);
+    memcpy(prevRow[row], padded, 17);
+  }
+}
+
+void writeLCDRow_P(uint8_t row, const __FlashStringHelper *ftext) {
+  char buf[17];
+  strncpy_P(buf, (PGM_P)ftext, 16);
+  buf[16] = '\0';
+  writeLCDRow(row, buf);
+}
+
+void showMessage(const char *line1, const char *line2) {
+  writeLCDRow(0, line1);
+  writeLCDRow(1, line2);
+  messageTimer = millis() + 600UL;
+}
+
+void showMessage_P(const __FlashStringHelper *line1,
+                   const __FlashStringHelper *line2) {
+  writeLCDRow_P(0, line1);
+  writeLCDRow_P(1, line2);
+  messageTimer = millis() + 600UL;
+}
+
+const __FlashStringHelper *modeFallbackLine2() {
+  if (activeMode == MODE_WINDOWS)
+    return F(" MODE: WINDOWS  ");
+  if (activeMode == MODE_SETUP)
+    return F(" MODE: SETUP    ");
+  return F(" MODE: DRIVE    ");
+}
+
+void updateLCD() {
+  if (messageTimer > 0 && millis() < messageTimer)
+    return;
+
+  char row0[17];
+  char row1[17];
+
+  // Setup-local menu: PIT FLASH SPEED (accessible even when SimHub/game is idle)
+  if (activeMode == MODE_SETUP && currentControlMode == 5) {
+    memset(row0, ' ', 16);
+    row0[16] = '\0';
+    memcpy(row0, "PIT FLASH", 9);
+    if (animationTimer > 0 && millis() < animationTimer) {
+      row0[14] = animRight ? '>' : '<';
+      row0[15] = animRight ? '>' : '<';
+    }
+    if (extraSettings.pitFlashMs == 0) {
+      snprintf_P(row1, sizeof(row1), PSTR("OFF (SABIT ISIK)"));
+    } else {
+      snprintf_P(row1, sizeof(row1), PSTR("HIZ: %u ms"), extraSettings.pitFlashMs);
+    }
+    writeLCDRow(0, row0);
+    writeLCDRow(1, row1);
+    return;
+  }
+
+  // Dedicated WINDOWS MODE (works both in-game and out-of-game)
+  if (activeMode == MODE_WINDOWS) {
+    writeLCDRow_P(0, F("  WINDOWS MODE  "));
+    writeLCDRow_P(1, F("VOL / PLAY / TRK"));
+    return;
+  }
+
+  // 1. WAITING SIMHUB (No telemetry received or timed out)
+  if (!isSimHubConnected) {
+    CustomMsg m;
+    readCustomMsg(MSG_WAIT, m);
+    writeLCDRow(0, m.l1);
+    if (m.l2[0] != '\0')
+      writeLCDRow(1, m.l2);
+    else
+      writeLCDRow_P(1, modeFallbackLine2());
+    return;
+  }
+
+  // 2. READY TO RACE (SimHub connected, game not running)
+  if (!isGameRunning) {
+    CustomMsg m;
+    readCustomMsg(MSG_READY, m);
+    writeLCDRow(0, m.l1);
+    if (m.l2[0] != '\0')
+      writeLCDRow(1, m.l2);
+    else
+      writeLCDRow_P(1, modeFallbackLine2());
+    return;
+  }
+
+  // 3. SETUP MODE (MFD)
+  if (activeMode == MODE_SETUP) {
+    const char *modeName = "TC LEVEL";
+    if (currentControlMode == 0)
+      modeName = "FFB GAIN";
+    else if (currentControlMode == 1)
+      modeName = "ABS LEVEL";
+    else if (currentControlMode == 2)
+      modeName = "TC LEVEL";
+    else if (currentControlMode == 3)
+      modeName = "BRAKE BIAS";
+    else if (currentControlMode == 4)
+      modeName = "ENGINE MAP";
+
+    memset(row0, ' ', 16);
+    row0[16] = '\0';
+    size_t lenName = strlen(modeName);
+    if (lenName > 14)
+      lenName = 14;
+    memcpy(row0, modeName, lenName);
+
+    if (animationTimer > 0 && millis() < animationTimer) {
+      row0[14] = animRight ? '>' : '<';
+      row0[15] = animRight ? '>' : '<';
+    }
+
+    snprintf(row1, sizeof(row1), "T%s A%s M%s B%s", gameTC, gameABS, gameMap,
+             gameBias);
+    writeLCDRow(0, row0);
+    writeLCDRow(1, row1);
+    return;
+  }
+
+  // 4. DRIVE MODE (PIT / TELEMETRY)
+  if (gamePit == 1) {
+    snprintf(row1, sizeof(row1), "SPD: %s kmh", gameSpd);
+    writeLCDRow(0, " !! PIT LIMIT !!");
+    writeLCDRow(1, row1);
+    return;
+  }
+
+  if (raceScreenPage == 0) {
+    memset(row0, ' ', 16);
+    row0[16] = '\0';
+
+    // Lap at left (cols 0..5)
+    size_t lapLen = strlen(gameLap);
+    if (lapLen > 5)
+      lapLen = 5;
+    memcpy(row0, gameLap, lapLen);
+
+    // Gear at center (col 7..9)
+    size_t gearLen = strlen(gameGear);
+    if (gearLen > 3)
+      gearLen = 3;
+    memcpy(row0 + 7, gameGear, gearLen);
+
+    // Speed right-aligned (cols 12..15)
+    size_t spdLen = strlen(gameSpd);
+    if (spdLen > 4)
+      spdLen = 4;
+    if (spdLen > 0) {
+      memcpy(row0 + (16 - spdLen), gameSpd, spdLen);
+    }
+
+    snprintf(row1, sizeof(row1), "T%s A%s M%s B%s", gameTC, gameABS, gameMap,
+             gameBias);
+    writeLCDRow(0, row0);
+    writeLCDRow(1, row1);
+  } else if (raceScreenPage == 1) {
+    writeLCDRow(0, "CURRENT LAP:");
+    writeLCDRow(1, lapCur);
+  } else if (raceScreenPage == 2) {
+    writeLCDRow(0, "LAST LAP:");
+    writeLCDRow(1, lapLast);
+  } else if (raceScreenPage == 3) {
+    writeLCDRow(0, "BEST LAP:");
+    writeLCDRow(1, lapBest);
+  } else if (raceScreenPage == 4) {
+    writeLCDRow(0, "DELTA BEST:");
+    writeLCDRow(1, lapDelta);
+  }
+}
+
+// -----------------------------------------------------------
+// NON-BLOCKING KEYBOARD & GAMEPAD EXECUTION ENGINE
+// -----------------------------------------------------------
+uint8_t keycodeModifierBit(uint8_t code) {
+  if (code == KEY_LEFT_CTRL || code == KEY_RIGHT_CTRL)
+    return MOD_CTRL;
+  if (code == KEY_LEFT_SHIFT || code == KEY_RIGHT_SHIFT)
+    return MOD_SHIFT;
+  if (code == KEY_LEFT_ALT || code == KEY_RIGHT_ALT)
+    return MOD_ALT;
+  if (code == KEY_LEFT_GUI || code == KEY_RIGHT_GUI)
+    return MOD_GUI;
+  return 0;
+}
+
+bool slotUsesModifier(int8_t slot, uint8_t modBit) {
+  if (slot < 0 || slot >= NUM_SLOTS)
+    return false;
+  const ActionBinding &b = bindings[slot];
+  if (b.type != ACT_KEY)
+    return false;
+  return (b.modifiers & modBit) || (keycodeModifierBit(b.code) == modBit);
+}
+
+bool isModifierStillNeeded(uint8_t modBit) {
+  for (uint8_t i = 0; i < 4; i++) {
+    if (activeTaps[i].active && activeTaps[i].type == ACT_KEY) {
+      if ((activeTaps[i].modifiers & modBit) ||
+          (keycodeModifierBit(activeTaps[i].code) == modBit)) {
+        return true;
+      }
+    }
+  }
+  if (slotUsesModifier(heldStickSlot, modBit))
+    return true;
+  if (slotUsesModifier(heldBtnSlot, modBit))
+    return true;
+  return false;
+}
+
+void pressModifiers(uint8_t mods) {
+  if (mods & MOD_CTRL)
+    Keyboard.press(KEY_LEFT_CTRL);
+  if (mods & MOD_SHIFT)
+    Keyboard.press(KEY_LEFT_SHIFT);
+  if (mods & MOD_ALT)
+    Keyboard.press(KEY_LEFT_ALT);
+  if (mods & MOD_GUI)
+    Keyboard.press(KEY_LEFT_GUI);
+}
+
+void releaseModifiersSafely(uint8_t mods) {
+  if ((mods & MOD_CTRL) && !isModifierStillNeeded(MOD_CTRL))
+    Keyboard.release(KEY_LEFT_CTRL);
+  if ((mods & MOD_SHIFT) && !isModifierStillNeeded(MOD_SHIFT))
+    Keyboard.release(KEY_LEFT_SHIFT);
+  if ((mods & MOD_ALT) && !isModifierStillNeeded(MOD_ALT))
+    Keyboard.release(KEY_LEFT_ALT);
+  if ((mods & MOD_GUI) && !isModifierStillNeeded(MOD_GUI))
+    Keyboard.release(KEY_LEFT_GUI);
+}
+
+void triggerTap(uint8_t type, uint8_t mods, uint8_t code,
+                unsigned long durationMs = DEFAULT_TAP_MS) {
+  if (type != ACT_KEY && type != ACT_GAMEPAD)
+    return;
+  if (type == ACT_KEY && code == 0)
+    return;
+  if (type == ACT_GAMEPAD && (code < 1 || code > 32))
+    return;
+
+  // Reuse matching active tap or find a free slot
+  int8_t idx = -1;
+  for (uint8_t i = 0; i < 4; i++) {
+    if (activeTaps[i].active && activeTaps[i].type == type &&
+        activeTaps[i].code == code) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx == -1) {
+    for (uint8_t i = 0; i < 4; i++) {
+      if (!activeTaps[i].active) {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx == -1) {
+    // Evict oldest slot cleanly
+    idx = 0;
+    ActiveTap old = activeTaps[0];
+    activeTaps[0].active = false;
+    if (old.type == ACT_KEY) {
+      Keyboard.release(old.code);
+      releaseModifiersSafely(old.modifiers);
+    } else if (old.type == ACT_GAMEPAD) {
+      Gamepad.releaseButton(old.code);
+    }
+  }
+
+  activeTaps[idx].active = true;
+  activeTaps[idx].type = type;
+  activeTaps[idx].modifiers = mods;
+  activeTaps[idx].code = code;
+  activeTaps[idx].releaseAt = millis() + durationMs;
+
+  if (type == ACT_KEY) {
+    pressModifiers(mods);
+    Keyboard.press(code);
+  } else {
+    Gamepad.pressButton(code);
+  }
+}
+
+void updateActiveTaps() {
+  unsigned long now = millis();
+  for (uint8_t i = 0; i < 4; i++) {
+    if (activeTaps[i].active && (long)(now - activeTaps[i].releaseAt) >= 0) {
+      ActiveTap done = activeTaps[i];
+      activeTaps[i].active = false;
+      if (done.type == ACT_KEY) {
+        Keyboard.release(done.code);
+        releaseModifiersSafely(done.modifiers);
+      } else if (done.type == ACT_GAMEPAD) {
+        Gamepad.releaseButton(done.code);
       }
     }
   }
 }
 
+void executeInternal(uint8_t internalCode) {
+  switch (internalCode) {
+  case INT_PAGE_NEXT:
+    activeMode = MODE_DRIVE;
+    raceScreenPage++;
+    if (raceScreenPage > 4)
+      raceScreenPage = 0;
+    updateLCD();
+    break;
+  case INT_PAGE_PREV:
+    activeMode = MODE_DRIVE;
+    raceScreenPage--;
+    if (raceScreenPage < 0)
+      raceScreenPage = 4;
+    updateLCD();
+    break;
+  case INT_MODE_NEXT:
+    if (millis() - lastMenuCycle > 250UL) {
+      lastMenuCycle = millis();
+      activeMode = MODE_SETUP;
+      currentControlMode++;
+      if (currentControlMode > 5)
+        currentControlMode = 0;
+      updateLCD();
+    }
+    break;
+  case INT_SELECT_FFB:
+    activeMode = MODE_SETUP;
+    currentControlMode = 0;
+    updateLCD();
+    break;
+  case INT_SELECT_ABS:
+    activeMode = MODE_SETUP;
+    currentControlMode = 1;
+    updateLCD();
+    break;
+  case INT_SELECT_TC:
+    activeMode = MODE_SETUP;
+    currentControlMode = 2;
+    updateLCD();
+    break;
+  case INT_SELECT_BIAS:
+    activeMode = MODE_SETUP;
+    currentControlMode = 3;
+    updateLCD();
+    break;
+  case INT_SELECT_MAP:
+    activeMode = MODE_SETUP;
+    currentControlMode = 4;
+    updateLCD();
+    break;
+  case INT_SELECT_PITFLASH:
+    activeMode = MODE_SETUP;
+    currentControlMode = 5;
+    updateLCD();
+    break;
+  case INT_CYCLE_MODE:
+    stopHold(heldStickSlot);
+    stopHold(heldBtnSlot);
+    if (activeMode == MODE_WINDOWS) {
+      activeMode = MODE_SETUP;
+      showMessage_P(F(">> SETUP MODE <<"), F("Stick: MFD"));
+    } else if (activeMode == MODE_SETUP) {
+      activeMode = MODE_DRIVE;
+      showMessage_P(F(">> DRIVE MODE <<"), F("Stick: GEARS"));
+    } else {
+      activeMode = MODE_WINDOWS;
+      showMessage_P(F(">> WINDOWS MODE "), F("VOL / PLAY / TRK"));
+    }
+    lcd.noBacklight();
+    backlightOn = false;
+    modeBlinkUntil = millis() + 100UL;
+    break;
+  default:
+    break;
+  }
+}
+
+void stopHold(int8_t &heldSlot) {
+  if (heldSlot < 0 || heldSlot >= NUM_SLOTS)
+    return;
+  int8_t oldSlot = heldSlot;
+  heldSlot = -1;
+  const ActionBinding &b = bindings[oldSlot];
+  if (b.type == ACT_KEY && b.code != 0) {
+    Keyboard.release(b.code);
+    releaseModifiersSafely(b.modifiers);
+  } else if (b.type == ACT_GAMEPAD && b.code >= 1 && b.code <= 32) {
+    Gamepad.releaseButton(b.code);
+  }
+}
+
+void startHold(uint8_t slot, int8_t &heldSlot) {
+  if (slot >= NUM_SLOTS)
+    return;
+  if (heldSlot == (int8_t)slot)
+    return;
+  stopHold(heldSlot);
+
+  const ActionBinding &b = bindings[slot];
+  if (b.type == ACT_KEY && b.code != 0) {
+    heldSlot = (int8_t)slot;
+    pressModifiers(b.modifiers);
+    Keyboard.press(b.code);
+    if (b.label[0] != '\0')
+      showMessage(b.label, "HOLDING...");
+  } else if (b.type == ACT_GAMEPAD && b.code >= 1 && b.code <= 32) {
+    heldSlot = (int8_t)slot;
+    Gamepad.pressButton(b.code);
+    if (b.label[0] != '\0')
+      showMessage(b.label, "HOLDING...");
+  }
+}
+
+void triggerSlotTap(uint8_t slot, unsigned long durationMs = DEFAULT_TAP_MS) {
+  if (slot >= NUM_SLOTS)
+    return;
+  const ActionBinding &b = bindings[slot];
+  if (b.type == ACT_NONE)
+    return;
+  if (b.type == ACT_INTERNAL) {
+    executeInternal(b.code);
+  } else {
+    triggerTap(b.type, b.modifiers, b.code, durationMs);
+  }
+  if (b.label[0] != '\0') {
+    showMessage(b.label, "");
+  }
+}
+
+void executeSlotPress(uint8_t slot, int8_t &heldSlot) {
+  if (slot >= NUM_SLOTS)
+    return;
+  if (monitorEnabled) {
+    Serial.print(F("EVT:"));
+    Serial.println(slot);
+  }
+  const ActionBinding &b = bindings[slot];
+  if (b.type == ACT_NONE)
+    return;
+  if ((b.flags & FLAG_HOLD) &&
+      (b.type == ACT_KEY || b.type == ACT_GAMEPAD)) {
+    startHold(slot, heldSlot);
+  } else {
+    triggerSlotTap(slot);
+  }
+}
+
+// -----------------------------------------------------------
+// SERIAL PROTOCOL & TELEMETRY PARSER (NON-BLOCKING)
+// -----------------------------------------------------------
+void copyBounded(char *dst, size_t dstSize, const char *src) {
+  if (dstSize == 0)
+    return;
+  if (src == NULL) {
+    dst[0] = '\0';
+    return;
+  }
+  strncpy(dst, src, dstSize - 1);
+  dst[dstSize - 1] = '\0';
+}
+
+void printConfigLine(uint8_t idx) {
+  const ActionBinding &b = bindings[idx];
+  Serial.print(F("CFG:"));
+  Serial.print(idx);
+  Serial.print(',');
+  Serial.print(b.type);
+  Serial.print(',');
+  Serial.print(b.modifiers);
+  Serial.print(',');
+  Serial.print(b.code);
+  Serial.print(',');
+  Serial.print(b.flags);
+  Serial.print(',');
+  Serial.println(b.label);
+}
+
+void handleCommand(char *line) {
+  if (strcmp(line, "$PING") == 0) {
+    Serial.println(F("OK:IDRIVE:V2:SLOTS=30"));
+    return;
+  }
+
+  if (strcmp(line, "$STATUS") == 0) {
+    Serial.print(F("STAT:SIMHUB="));
+    Serial.print(isSimHubConnected ? 1 : 0);
+    Serial.print(F(",GAME="));
+    Serial.print(isGameRunning ? 1 : 0);
+    Serial.print(F(",MODE="));
+    if (activeMode == MODE_WINDOWS)
+      Serial.println(F("WINDOWS"));
+    else if (activeMode == MODE_SETUP)
+      Serial.println(F("SETUP"));
+    else
+      Serial.println(F("DRIVE"));
+    return;
+  }
+
+  if (strcmp(line, "$GETCFG") == 0) {
+    for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+      printConfigLine(i);
+    }
+    Serial.print(F("OPT:PITFLASH="));
+    Serial.println(extraSettings.pitFlashMs);
+    Serial.print(F("OPT:SLEEP="));
+    Serial.println(extraSettings.idleSleep);
+    Serial.print(F("OPT:MEDIA="));
+    Serial.println(extraSettings.idleMedia);
+    for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
+      CustomMsg m;
+      readCustomMsg(i, m);
+      Serial.print(F("MSG:"));
+      Serial.print(i);
+      Serial.print('|');
+      Serial.print(m.l1);
+      Serial.print('|');
+      Serial.println(m.l2);
+    }
+    Serial.println(F("CFG:END"));
+    return;
+  }
+
+  if (strncmp(line, "$MSG:", 5) == 0) {
+    char *p = line + 5;
+    char *idTok = strsep(&p, "|");
+    char *l1Tok = strsep(&p, "|");
+    char *l2Tok = p;
+    if (!idTok || !l1Tok) {
+      Serial.println(F("ERR:BAD_MSG"));
+      return;
+    }
+    int id = atoi(idTok);
+    if (id < 0 || id >= NUM_CUSTOM_MSGS) {
+      Serial.println(F("ERR:BAD_MSG"));
+      return;
+    }
+    CustomMsg m;
+    memset(&m, 0, sizeof(CustomMsg));
+    uint8_t j = 0;
+    for (uint8_t k = 0; l1Tok[k] != '\0' && j < 16; k++) {
+      char ch = l1Tok[k];
+      if (ch >= 32 && ch <= 126 && ch != '|')
+        m.l1[j++] = ch;
+    }
+    if (l2Tok != NULL) {
+      j = 0;
+      for (uint8_t k = 0; l2Tok[k] != '\0' && j < 16; k++) {
+        char ch = l2Tok[k];
+        if (ch >= 32 && ch <= 126 && ch != '|')
+          m.l2[j++] = ch;
+      }
+    }
+    EEPROM.put(msgEepromAddr((uint8_t)id), m);
+    saveConfig();
+    updateLCD();
+    Serial.print(F("OK:MSG:"));
+    Serial.println(id);
+    return;
+  }
+
+  if (strncmp(line, "$TESTMSG:", 9) == 0) {
+    int id = atoi(line + 9);
+    if (id < 0 || id >= NUM_CUSTOM_MSGS) {
+      Serial.println(F("ERR:BAD_MSG"));
+      return;
+    }
+    CustomMsg m;
+    readCustomMsg((uint8_t)id, m);
+    wakeUntil = millis() + 2000UL;
+    lcd.backlight();
+    backlightOn = true;
+    showMessage(m.l1, m.l2);
+    messageTimer = millis() + 1500UL;
+    Serial.print(F("OK:TESTMSG:"));
+    Serial.println(id);
+    return;
+  }
+
+  if (strcmp(line, "$HELLO") == 0) {
+    isSimHubConnected = true;
+    lastTelemetryReceived = millis();
+    wakeUntil = 0;
+    lcd.backlight();
+    backlightOn = true;
+    CustomMsg m;
+    readCustomMsg(MSG_HELLO, m);
+    showMessage(m.l1, m.l2);
+    messageTimer = millis() + 1200UL;
+    Serial.println(F("OK:HELLO"));
+    return;
+  }
+
+  if (strcmp(line, "$BYE") == 0) {
+    isSimHubConnected = false;
+    isGameRunning = false;
+    gamePit = 0;
+    gameRPM = 0;
+    wakeUntil = 0;
+    CustomMsg m;
+    readCustomMsg(MSG_BYE, m);
+    if (m.l1[0] != '\0' || m.l2[0] != '\0') {
+      lcd.backlight();
+      backlightOn = true;
+      showMessage(m.l1, m.l2);
+      messageTimer = millis() + 1200UL;
+    } else {
+      messageTimer = 0;
+      updateLCD();
+    }
+    Serial.println(F("OK:BYE"));
+    return;
+  }
+
+  if (strncmp(line, "$SLEEP:", 7) == 0) {
+    extraSettings.idleSleep = (atoi(line + 7) != 0) ? 1 : 0;
+    if (extraSettings.idleSleep == 0) {
+      lcd.backlight();
+      backlightOn = true;
+    } else {
+      wakeUntil = 0;
+    }
+    Serial.print(F("OK:SLEEP:"));
+    Serial.println(extraSettings.idleSleep);
+    return;
+  }
+
+  if (strncmp(line, "$MEDIA:", 7) == 0) {
+    extraSettings.idleMedia = (atoi(line + 7) != 0) ? 1 : 0;
+    Serial.print(F("OK:MEDIA:"));
+    Serial.println(extraSettings.idleMedia);
+    return;
+  }
+
+  if (strncmp(line, "$PITFLASH:", 10) == 0) {
+    extraSettings.pitFlashMs = sanitizePitFlashMs(atol(line + 10));
+    pitFlashPreviewUntil = millis() + 1500UL;
+    updateLCD();
+    Serial.print(F("OK:PITFLASH:"));
+    Serial.println(extraSettings.pitFlashMs);
+    return;
+  }
+
+  if (strcmp(line, "$SAVE") == 0) {
+    saveConfig();
+    Serial.println(F("OK:SAVED"));
+    return;
+  }
+
+  if (strcmp(line, "$RESET") == 0) {
+    stopHold(heldStickSlot);
+    stopHold(heldBtnSlot);
+    loadDefaultConfig();
+    writeDefaultMsgsToEEPROM();
+    saveConfig();
+    Serial.println(F("OK:RESET"));
+    return;
+  }
+
+  if (strcmp(line, "$MON:1") == 0) {
+    monitorEnabled = true;
+    Serial.println(F("OK:MON:1"));
+    return;
+  }
+
+  if (strcmp(line, "$MON:0") == 0) {
+    monitorEnabled = false;
+    Serial.println(F("OK:MON:0"));
+    return;
+  }
+
+  if (strncmp(line, "$TEST:", 6) == 0) {
+    int idx = atoi(line + 6);
+    if (idx < 0 || idx >= NUM_SLOTS) {
+      Serial.println(F("ERR:BAD_SLOT"));
+      return;
+    }
+    triggerSlotTap((uint8_t)idx, 150UL);
+    Serial.print(F("OK:TEST:"));
+    Serial.println(idx);
+    return;
+  }
+
+  if (strncmp(line, "$TESTRAW:", 9) == 0) {
+    char *p = line + 9;
+    char *tTok = strsep(&p, ",");
+    char *mTok = strsep(&p, ",");
+    char *cTok = strsep(&p, ",");
+    if (!tTok || !mTok || !cTok) {
+      Serial.println(F("ERR:BAD_TESTRAW"));
+      return;
+    }
+    uint8_t t = (uint8_t)atoi(tTok);
+    uint8_t m = (uint8_t)atoi(mTok);
+    uint8_t c = (uint8_t)atoi(cTok);
+    triggerTap(t, m, c, 150UL);
+    Serial.println(F("OK:TESTRAW"));
+    return;
+  }
+
+  if (strncmp(line, "$SET:", 5) == 0) {
+    char *p = line + 5;
+    char *iTok = strsep(&p, ",");
+    char *tTok = strsep(&p, ",");
+    char *mTok = strsep(&p, ",");
+    char *cTok = strsep(&p, ",");
+    char *fTok = strsep(&p, ",");
+    char *lblTok = p; // Remainder (may contain spaces or be NULL)
+
+    if (!iTok || !tTok || !mTok || !cTok || !fTok) {
+      Serial.println(F("ERR:BAD_SET"));
+      return;
+    }
+    int idx = atoi(iTok);
+    if (idx < 0 || idx >= NUM_SLOTS) {
+      Serial.println(F("ERR:BAD_SLOT"));
+      return;
+    }
+
+    stopHold(heldStickSlot);
+    stopHold(heldBtnSlot);
+
+    bindings[idx].type = (uint8_t)atoi(tTok);
+    bindings[idx].modifiers = (uint8_t)atoi(mTok);
+    bindings[idx].code = (uint8_t)atoi(cTok);
+    bindings[idx].flags = (uint8_t)atoi(fTok);
+
+    memset(bindings[idx].label, 0, sizeof(bindings[idx].label));
+    if (lblTok != NULL) {
+      uint8_t j = 0;
+      for (uint8_t k = 0; lblTok[k] != '\0' && j < 9; k++) {
+        char ch = lblTok[k];
+        if (ch == ',' || ch == '\r' || ch == '\n')
+          continue;
+        bindings[idx].label[j++] = ch;
+      }
+    }
+
+    Serial.print(F("OK:SET:"));
+    Serial.println(idx);
+    return;
+  }
+
+  Serial.println(F("ERR:UNKNOWN_CMD"));
+}
+
+void handleTelemetryLine(char *line) {
+  bool sawKnownField = false;
+  char *cursor = line;
+
+  while (cursor != NULL && *cursor != '\0') {
+    char *token = strsep(&cursor, "|");
+    if (token == NULL || *token == '\0')
+      continue;
+
+    char *colon = strchr(token, ':');
+    if (colon == NULL)
+      continue;
+    *colon = '\0';
+    const char *key = token;
+    const char *val = colon + 1;
+
+    if (strcmp(key, "G") == 0) {
+      copyBounded(gameGear, sizeof(gameGear), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "S") == 0) {
+      copyBounded(gameSpd, sizeof(gameSpd), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "C") == 0) {
+      copyBounded(lapCur, sizeof(lapCur), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "L") == 0) {
+      copyBounded(lapLast, sizeof(lapLast), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "BS") == 0) {
+      copyBounded(lapBest, sizeof(lapBest), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "D") == 0) {
+      copyBounded(lapDelta, sizeof(lapDelta), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "T") == 0) {
+      copyBounded(gameTC, sizeof(gameTC), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "F") == 0) {
+      copyBounded(gameBias, sizeof(gameBias), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "M") == 0) {
+      copyBounded(gameMap, sizeof(gameMap), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "A") == 0) {
+      copyBounded(gameABS, sizeof(gameABS), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "LP") == 0) {
+      copyBounded(gameLap, sizeof(gameLap), val);
+      sawKnownField = true;
+    } else if (strcmp(key, "R") == 0) {
+      gameRPM = atoi(val);
+      sawKnownField = true;
+    } else if (strcmp(key, "MR") == 0) {
+      gameMaxRPM = atoi(val);
+      sawKnownField = true;
+    } else if (strcmp(key, "P") == 0) {
+      gamePit = atoi(val);
+      sawKnownField = true;
+    } else if (strcmp(key, "GR") == 0) {
+      isGameRunning = (atoi(val) == 1);
+      sawKnownField = true;
+    }
+  }
+
+  if (sawKnownField) {
+    isSimHubConnected = true;
+    lastTelemetryReceived = millis();
+  }
+}
+
+void processSerialLine(char *line) {
+  // Trim trailing spaces
+  size_t l = strlen(line);
+  while (l > 0 && (line[l - 1] == ' ' || line[l - 1] == '\t')) {
+    line[--l] = '\0';
+  }
+  while (*line == ' ' || *line == '\t') {
+    line++;
+  }
+  if (*line == '\0')
+    return;
+
+  if (line[0] == '$') {
+    handleCommand(line);
+  } else {
+    handleTelemetryLine(line);
+  }
+}
+
+void pollSerial() {
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r')
+      continue;
+    if (c == '\n') {
+      if (!serialOverflow && serialLen > 0) {
+        serialBuf[serialLen] = '\0';
+        processSerialLine(serialBuf);
+      }
+      serialLen = 0;
+      serialOverflow = false;
+    } else if (!serialOverflow) {
+      if (serialLen < sizeof(serialBuf) - 1) {
+        serialBuf[serialLen++] = c;
+      } else {
+        serialOverflow = true;
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------
+// CAN-BUS HANDLER (BMW iDrive ZBE3)
+// -----------------------------------------------------------
+int8_t mapSurroundButtonSlot(byte btn) {
+  switch (btn) {
+  case 0x01:
+    return SLOT_BTN_MENU;
+  case 0x10:
+    return SLOT_BTN_MEDIA;
+  case 0x40:
+    return SLOT_BTN_TEL;
+  case 0x08:
+    return SLOT_BTN_RADIO;
+  case 0x04:
+    return SLOT_BTN_OPTION;
+  case 0x02:
+    return SLOT_BTN_BACK;
+  default:
+    return -1;
+  }
+}
+
+bool isMediaControlActive() {
+  if (activeMode == MODE_WINDOWS)
+    return true;
+  return !isSimHubConnected && extraSettings.idleMedia == 1 &&
+         !(activeMode == MODE_SETUP && currentControlMode == 5);
+}
+
+void triggerMediaTap_P(uint16_t usage, const __FlashStringHelper *l1,
+                       const __FlashStringHelper *l2) {
+  if (mediaActive) {
+    Media.release();
+  }
+  Media.press(usage);
+  mediaActive = true;
+  mediaReleaseAt = millis() + 25UL;
+  wakeUntil = millis() + 5000UL;
+  lcd.backlight();
+  backlightOn = true;
+  showMessage_P(l1, l2);
+}
+
+void handleRotary(uint16_t cur) {
+  if (!rotaryInitialized) {
+    lastRotaryValue = cur;
+    rotaryInitialized = true;
+    return;
+  }
+  int16_t diff = (int16_t)(cur - lastRotaryValue);
+  lastRotaryValue = cur;
+  if (diff == 0)
+    return;
+
+  bool isRight = (diff > 0);
+  int16_t steps = isRight ? diff : -diff;
+  if (steps > 3)
+    steps = 3;
+
+  if (isMediaControlActive()) {
+    for (int16_t s = 0; s < steps; s++) {
+      triggerMediaTap_P(isRight ? MEDIA_VOL_UP : MEDIA_VOL_DOWN,
+                        isRight ? F("VOLUME +") : F("VOLUME -"),
+                        isRight ? F(">>>") : F("<<<"));
+    }
+    return;
+  }
+
+  uint8_t slot;
+  if (activeMode == MODE_DRIVE) {
+    slot = isRight ? SLOT_DRV_ROT_CW : SLOT_DRV_ROT_CCW;
+  } else if (currentControlMode == 5) {
+    for (int16_t s = 0; s < steps; s++) {
+      extraSettings.pitFlashMs = stepPitFlash(extraSettings.pitFlashMs, isRight);
+    }
+    animRight = isRight;
+    animationTimer = millis() + 300UL;
+    pitFlashPreviewUntil = millis() + 1500UL;
+    pitFlashSaveAt = millis() + 1500UL;
+    updateLCD();
+    return;
+  } else {
+    slot = (uint8_t)(SLOT_SET_FFB_INC + currentControlMode * 2 + (isRight ? 0 : 1));
+    animRight = isRight;
+    animationTimer = millis() + 300UL;
+  }
+
+  for (int16_t s = 0; s < steps; s++) {
+    if (monitorEnabled) {
+      Serial.print(F("EVT:"));
+      Serial.println(slot);
+    }
+    triggerSlotTap(slot);
+  }
+}
+
+void pollCAN() {
+  if (CAN0.checkReceive() != CAN_MSGAVAIL)
+    return;
+  CAN0.readMsgBuf(&rxId, &len, rxBuf);
+
+  if (rxId == 0x5E7 && len >= 5 && rxBuf[4] != 0x01) {
+    byte resp[] = {0x1D, 0xE1, 0x00, 0xF0, 0xFF, 0x7F, 0xDE, rxBuf[3]};
+    CAN0.sendMsgBuf(0x273, 0, 8, resp);
+  } else if (rxId == 0x264 && len >= 5) {
+    uint16_t cur = ((uint16_t)rxBuf[4] << 8) | rxBuf[3];
+    if (rotaryInitialized && cur != lastRotaryValue) {
+      wakeUntil = millis() + 5000UL;
+    }
+    handleRotary(cur);
+  } else if (rxId == 0x267 && len >= 6) {
+    byte event = rxBuf[3];
+    byte type = rxBuf[4];
+    byte btn = rxBuf[5];
+    if (event != 0x00) {
+      wakeUntil = millis() + 5000UL;
+    }
+
+    if (type == 0xDD) { // JOYSTICK DIRECTIONS
+      if (event == 0x00) {
+        stickLatchedDir = 0;
+        stopHold(heldStickSlot);
+      } else {
+        byte dir = event & 0xF0; // 0x10=Up, 0x20=Right, 0x40=Down, 0x80=Left
+        if (dir != stickLatchedDir &&
+            (dir == 0x10 || dir == 0x20 || dir == 0x40 || dir == 0x80)) {
+          stickLatchedDir = dir;
+          if (isMediaControlActive()) {
+            if (dir == 0x20)
+              triggerMediaTap_P(MEDIA_NEXT, F("MEDIA"), F("NEXT TRACK"));
+            else if (dir == 0x80)
+              triggerMediaTap_P(MEDIA_PREV, F("MEDIA"), F("PREV TRACK"));
+            else
+              triggerMediaTap_P(MEDIA_MUTE, F("VOLUME"), F("MUTE / UNMUTE"));
+          } else {
+            uint8_t offset = 0;
+            if (dir == 0x10)
+              offset = 0; // Up
+            else if (dir == 0x40)
+              offset = 1; // Down
+            else if (dir == 0x80)
+              offset = 2; // Left
+            else
+              offset = 3; // Right
+
+            uint8_t slot =
+                (uint8_t)((activeMode == MODE_DRIVE ? SLOT_DRV_UP : SLOT_SET_UP) + offset);
+            executeSlotPress(slot, heldStickSlot);
+          }
+        }
+      }
+    } else if (type == 0xDE && btn == 0x01) { // JOYSTICK CENTER CLICK
+      if (event == 0x01) {
+        if (isMediaControlActive()) {
+          triggerMediaTap_P(MEDIA_PLAY_PAUSE, F("MEDIA"), F("PLAY / PAUSE"));
+        } else {
+          uint8_t slot = (activeMode == MODE_DRIVE) ? SLOT_DRV_CLICK : SLOT_SET_CLICK;
+          executeSlotPress(slot, heldBtnSlot);
+        }
+      } else if (event == 0x00) {
+        stopHold(heldBtnSlot);
+      }
+    } else if (type == 0xC0) { // SURROUND BUTTONS
+      if (event == 0x00) {
+        if (navPressed && !navLongFired) {
+          executeSlotPress(SLOT_BTN_NAV_SHORT, heldBtnSlot);
+        }
+        navPressed = false;
+        stopHold(heldBtnSlot);
+      } else if (btn == 0x20) { // NAV: Short vs Long (Ignition)
+        if (event == 0x01) {
+          navPressTime = millis();
+          navPressed = true;
+          navLongFired = false;
+        }
+      } else {
+        int8_t slot = mapSurroundButtonSlot(btn);
+        if (slot >= 0 && event == 0x01) {
+          executeSlotPress((uint8_t)slot, heldBtnSlot);
+        }
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------
+// SETUP & MAIN LOOP
+// -----------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  loadConfig();
+
   lcd.begin(16, 2);
-  lcd.backlight(); // JUMPER TAKILI OLMALI
-  lcd.print("iDrive Pro");
-  lcd.setCursor(0, 1);
-  lcd.print("Hold Stick 0.6s");
+  lcd.backlight();
+  backlightOn = true;
+  {
+    CustomMsg bootMsg;
+    readCustomMsg(MSG_BOOT, bootMsg);
+    writeLCDRow(0, bootMsg.l1);
+    writeLCDRow(1, bootMsg.l2);
+  }
+  delay(1200);
 
-  delay(2000);
   Keyboard.begin();
+  Gamepad.begin();
+  Media.begin();
 
-  if (CAN0.begin(MCP_ANY, CAN_500KBPS, MCP_16MHZ) == CAN_OK)
-    ;
-  else
+  if (CAN0.begin(MCP_ANY, CAN_500KBPS, MCP_16MHZ) != CAN_OK) {
     CAN0.begin(MCP_ANY, CAN_500KBPS, MCP_8MHZ);
-
+  }
   CAN0.setMode(MCP_NORMAL);
 
   byte wake[] = {0xFD, 0x00};
@@ -217,268 +1621,123 @@ void setup() {
   updateLCD();
 }
 
-long unsigned int rxId;
-unsigned char len = 0;
-unsigned char rxBuf[8];
-
-void showMessage(const char *line1, const char *line2) {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print(line1);
-  lcd.setCursor(0, 1);
-  lcd.print(line2);
-  messageTimer = millis() + 600;
-}
-
-void showAnimation(bool right) {
-  if (!inRaceScreenMode && messageTimer == 0) {
-    lcd.setCursor(14, 0);
-    if (right)
-      lcd.print(">>");
-    else
-      lcd.print("<<");
-  }
-}
-
-void pressKey(char key, bool shift = false, bool ctrl = false) {
-  if (ctrl)
-    Keyboard.press(KEY_LEFT_CTRL);
-  if (shift)
-    Keyboard.press(KEY_LEFT_SHIFT);
-  Keyboard.press(key);
-  delay(50);
-  Keyboard.releaseAll();
-}
-void pressSpecial(uint8_t key) {
-  Keyboard.press(key);
-  delay(50);
-  Keyboard.releaseAll();
-}
-
 void loop() {
-  parseSerial();
+  pollSerial();
+  updateActiveTaps();
 
-  // --- PREMIUM FEATURE: SHIFT LIGHT & PIT FLASH ---
-  // Jumper takili olsa bile I2C uzerinden backlight kapatip acilabilir.
-  // RPM > %96 ise veya PIT MODE ise Flaş yap
-  bool shouldFlash = false;
+  unsigned long now = millis();
+  if (mediaActive && (long)(now - mediaReleaseAt) >= 0) {
+    mediaActive = false;
+    Media.release();
+  }
 
-  if (gamePit == 1)
-    shouldFlash = true; // Pit Limiter
-  else if (gameMaxRPM > 0 && gameRPM > (gameMaxRPM * 0.96))
-    shouldFlash = true; // Shift Light
+  // SimHub heartbeat timeout -> return cleanly to WAITING SIMHUB
+  if (isSimHubConnected && (now - lastTelemetryReceived > TELEMETRY_TIMEOUT_MS)) {
+    isSimHubConnected = false;
+    isGameRunning = false;
+    gamePit = 0;
+    gameRPM = 0;
+    updateLCD();
+  }
 
-  if (shouldFlash) {
-    if (millis() - lastFlashTime > 80) { // Hizli Flas (80ms)
-      lastFlashTime = millis();
-      shiftLightState = !shiftLightState;
-      if (shiftLightState)
-        lcd.backlight();
-      else
-        lcd.noBacklight();
+  // Debounced EEPROM save after adjusting Pit Flash on the iDrive wheel
+  if (pitFlashSaveAt > 0 && (long)(now - pitFlashSaveAt) >= 0) {
+    pitFlashSaveAt = 0;
+    saveConfig();
+  }
+
+  // Backlight management: mode blink, pit flash preview, shift light, or pit limiter flash
+  if (modeBlinkUntil > 0) {
+    if ((long)(now - modeBlinkUntil) >= 0) {
+      modeBlinkUntil = 0;
+      lcd.backlight();
+      backlightOn = true;
     }
   } else {
-    // Flas modu bittiyse isigi sabit ac
-    if (!shiftLightState) {
+    bool shouldFlash = false;
+    unsigned long flashInterval = 80UL;
+
+    if (pitFlashPreviewUntil > 0 && (long)(now - pitFlashPreviewUntil) < 0) {
+      if (extraSettings.pitFlashMs > 0) {
+        shouldFlash = true;
+        flashInterval = extraSettings.pitFlashMs;
+      }
+    } else {
+      pitFlashPreviewUntil = 0;
+      if (isSimHubConnected && isGameRunning && activeMode != MODE_WINDOWS) {
+        if (gamePit == 1) {
+          if (extraSettings.pitFlashMs > 0) {
+            shouldFlash = true;
+            flashInterval = extraSettings.pitFlashMs;
+          }
+        } else if (gameMaxRPM > 0 && gameRPM > (long)gameMaxRPM * 96L / 100L) {
+          shouldFlash = true;
+          flashInterval = 80UL;
+        }
+      }
+    }
+
+    bool inPitMenu = (activeMode == MODE_SETUP && currentControlMode == 5);
+    bool msgActive = (messageTimer > 0 && (long)(now - messageTimer) < 0);
+    bool wakeActive = (wakeUntil > 0 && (long)(now - wakeUntil) < 0);
+    if (!wakeActive)
+      wakeUntil = 0;
+
+    bool shouldSleep = (!isSimHubConnected && extraSettings.idleSleep == 1 &&
+                        !inPitMenu && !msgActive && !wakeActive);
+
+    if (shouldFlash) {
+      if (now - lastFlashTime >= flashInterval) {
+        lastFlashTime = now;
+        flashPhaseOn = !flashPhaseOn;
+        if (flashPhaseOn) {
+          lcd.backlight();
+          backlightOn = true;
+        } else {
+          lcd.noBacklight();
+          backlightOn = false;
+        }
+      }
+    } else if (shouldSleep) {
+      if (backlightOn) {
+        lcd.noBacklight();
+        backlightOn = false;
+        flashPhaseOn = true;
+      }
+    } else if (!backlightOn) {
       lcd.backlight();
-      shiftLightState = true;
+      backlightOn = true;
+      flashPhaseOn = true;
     }
   }
-  // ------------------------------------------------
 
-  // Keep Alive
-  if (millis() - lastKeepAlive > 1000) {
-    lastKeepAlive = millis();
+  // CAN Keep Alive (every 1s)
+  if (now - lastKeepAlive > 1000UL) {
+    lastKeepAlive = now;
     byte keepAlive[] = {0x63};
     CAN0.sendMsgBuf(0x563, 0, 1, keepAlive);
     byte lightMsg[] = {0xFD, 0x00};
     CAN0.sendMsgBuf(0x202, 0, 2, lightMsg);
   }
 
-  if (messageTimer > 0 && millis() > messageTimer) {
+  // Temporary LCD message expiry
+  if (messageTimer > 0 && (long)(now - messageTimer) >= 0) {
     messageTimer = 0;
     updateLCD();
   }
 
-  // JOYSTICK HOLD CHECK
-  if (joyPressed) {
-    if (!joyHeld && (millis() - joyPressTime > 600)) {
-      joyHeld = true;
-      inRaceScreenMode = !inRaceScreenMode; // Toggle Mode
-      if (inRaceScreenMode)
-        showMessage(">> DRIVE MODE <<", "Stick: GEARS");
-      else
-        showMessage(">> SETUP MODE <<", "Stick: MFD");
-      lcd.noBacklight();
-      delay(100);
-      lcd.backlight();
-    }
+  // Periodic LCD refresh
+  static unsigned long lastRefresh = 0;
+  if (now - lastRefresh >= 150UL) {
+    lastRefresh = now;
+    updateLCD();
   }
 
-  if (CAN0.checkReceive() == CAN_MSGAVAIL) {
-    CAN0.readMsgBuf(&rxId, &len, rxBuf);
-
-    if (rxId == 0x5E7 && rxBuf[4] != 0x01) {
-      byte resp[] = {0x1D, 0xE1, 0x00, 0xF0, 0xFF, 0x7F, 0xDE, rxBuf[3]};
-      CAN0.sendMsgBuf(0x273, 0, 8, resp);
-    } else if (rxId == 0x264) {
-      long currentRotary = (long)rxBuf[4] * 256 + rxBuf[3];
-      if (lastRotaryValue == -1)
-        lastRotaryValue = currentRotary;
-
-      if (currentRotary != lastRotaryValue) {
-        bool isRight = currentRotary > lastRotaryValue;
-
-        if (inRaceScreenMode) {
-          if (isRight) {
-            raceScreenPage++;
-            if (raceScreenPage > 4)
-              raceScreenPage = 0;
-          } else {
-            raceScreenPage--;
-            if (raceScreenPage < 0)
-              raceScreenPage = 4;
-          }
-          updateLCD();
-        } else {
-          showAnimation(isRight);
-          if (currentControlMode == 0) {
-            if (isRight)
-              pressSpecial(223);
-            else
-              pressSpecial(222);
-          } else if (currentControlMode == 1) {
-            if (isRight)
-              pressKey('a', true);
-            else
-              pressKey('a', false, true);
-          } else if (currentControlMode == 2) {
-            if (isRight)
-              pressKey('t', true);
-            else
-              pressKey('t', false, true);
-          } else if (currentControlMode == 3) {
-            if (isRight)
-              pressKey('b', true);
-            else
-              pressKey('b', false, true);
-          } else if (currentControlMode == 4) {
-            if (isRight)
-              pressKey('e', true);
-            else
-              pressKey('e', false, true);
-          }
-        }
-        lastRotaryValue = currentRotary;
-      }
-    } else if (rxId == 0x267) {
-      byte event = rxBuf[3];
-      byte type = rxBuf[4];
-      byte btn = rxBuf[5];
-
-      if (type == 0xDD) { // JOYSTICK DIRECTIONS
-        if (inRaceScreenMode) {
-          if (event == 0x11) {
-            if (!gearUpLatched) {
-              pressKey(' ');
-              showMessage("GEAR +", "^ ^ ^");
-              gearUpLatched = true;
-            }
-          } else if (event == 0x41) {
-            if (!gearDownLatched) {
-              pressSpecial(KEY_LEFT_ALT);
-              showMessage("GEAR -", "v v v");
-              gearDownLatched = true;
-            }
-          } else if (event == 0x81) {
-            Keyboard.press('h');
-            showMessage("HANDBRAKE", "HOLDING...");
-          } else if (event == 0x21) {
-            Keyboard.press('c');
-            showMessage("CLUTCH", "HOLDING...");
-          } else if (event == 0x00) {
-            gearUpLatched = false;
-            gearDownLatched = false;
-            Keyboard.release('h');
-            Keyboard.release('c');
-          }
-        } else {
-          if (event == 0x11)
-            pressSpecial(KEY_UP_ARROW);
-          else if (event == 0x21)
-            pressSpecial(KEY_RIGHT_ARROW);
-          else if (event == 0x41)
-            pressSpecial(KEY_DOWN_ARROW);
-          else if (event == 0x81)
-            pressSpecial(KEY_LEFT_ARROW);
-        }
-      } else if (type == 0xDE && btn == 0x01) { // JOYSTICK CLICK
-        if (event == 0x01) {
-          joyPressTime = millis();
-          joyPressed = true;
-          joyHeld = false;
-        } else if (event == 0x00) {
-          bool wasPressed = joyPressed;
-          joyPressed = false;
-          if (wasPressed && !joyHeld) {
-            if (inRaceScreenMode) {
-              pressKey('h', false, false);
-              showMessage("HORN", "BEEP BEEP");
-            } else {
-              if (millis() - lastMenuCycle > 500) {
-                lastMenuCycle = millis();
-                currentControlMode++;
-                if (currentControlMode > 4)
-                  currentControlMode = 0;
-                updateLCD();
-              }
-            }
-          }
-        }
-      } else if (type == 0xC0) {
-        if (event == 0x01) {
-          btnPressTime = millis(); // Mark button press time
-
-          if (btn == 0x04) {
-            pressKey('l', false, false);
-            showMessage("LIGHTS", "TOGGLE");
-          } else if (btn == 0x01) {
-            inRaceScreenMode = false;
-            currentControlMode = 0;
-            updateLCD();
-          } else if (btn == 0x10) {
-            inRaceScreenMode = false;
-            currentControlMode = 1;
-            updateLCD();
-          } else if (btn == 0x40) {
-            inRaceScreenMode = false;
-            currentControlMode = 2;
-            updateLCD();
-          } else if (btn == 0x08) {
-            inRaceScreenMode = false;
-            currentControlMode = 3;
-            updateLCD();
-          }
-
-          // NAV BUTTON (IGNITION HOLD FEATURE)
-          else if (btn == 0x20) {
-            // We will check release via timer, but for now just Setup Mode
-            // Switch for short press Actual Ignition Logic usually needs
-            // 'Hold', implementing simple switch for now
-            inRaceScreenMode = false;
-            currentControlMode = 4;
-            updateLCD();
-            // IGNITION SHORTCUT (Shift + I)
-            // pressKey('i', true, false);
-            // showMessage("IGNITION", "START");
-          }
-
-          else if (btn == 0x02) {
-            pressSpecial(KEY_ESC);
-            showMessage("PAUSE", "");
-          }
-        }
-      }
-    }
+  // Long hold: NAV Button -> Ignition / Long Slot
+  if (navPressed && !navLongFired && (now - navPressTime >= HOLD_THRESHOLD_MS)) {
+    navLongFired = true;
+    executeSlotPress(SLOT_BTN_NAV_LONG, heldBtnSlot);
   }
+
+  pollCAN();
 }
