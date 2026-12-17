@@ -1544,7 +1544,7 @@ void handleRotary(uint16_t cur) {
 }
 
 void sendIDriveLight(bool on) {
-  byte lightMsg[2] = {on ? (byte)0xFD : (byte)0x00, 0x00};
+  byte lightMsg[2] = {on ? (byte)0xFD : (byte)0xFE, 0x00};
   CAN0.sendMsgBuf(0x202, 0, 2, lightMsg);
 }
 
