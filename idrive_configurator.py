@@ -480,6 +480,8 @@ class IDriveConfiguratorApp:
         self.idle_sleep_var = tk.BooleanVar(value=True)
         self.idle_media = True
         self.idle_media_var = tk.BooleanVar(value=True)
+        self.usb_sleep = True
+        self.usb_sleep_var = tk.BooleanVar(value=True)
         self.custom_msgs: List[Tuple[str, str]] = [(d1, d2) for _, _, d1, d2 in CUSTOM_MSG_META]
         self.msg_vars: List[Tuple[tk.StringVar, tk.StringVar]] = [
             (tk.StringVar(value=d1), tk.StringVar(value=d2)) for _, _, d1, d2 in CUSTOM_MSG_META
@@ -1103,7 +1105,7 @@ class IDriveConfiguratorApp:
         # Idle Sleep & Media section
         sleep_box = tk.Frame(left_col, bg=self.CARD_ALT, padx=10, pady=8)
         sleep_box.pack(fill=tk.X, pady=(6, 0))
-        tk.Label(sleep_box, text="Uyku & Medya Modu (SimHub Kapalıyken)", bg=self.CARD_ALT, fg=self.FG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        tk.Label(sleep_box, text="Uyku & Medya Modu", bg=self.CARD_ALT, fg=self.FG, font=("Segoe UI", 10, "bold")).pack(anchor="w")
         ttk.Checkbutton(
             sleep_box,
             text="SimHub kapalıyken arka ışığı kapat (dokununca 5 sn yanar)",
@@ -1115,6 +1117,12 @@ class IDriveConfiguratorApp:
             text="SimHub kapalıyken Medya/Ses Modu (Tekerlek=Ses, Orta=Play, Sağ/Sol=Parça, Üst/Alt=Mute)",
             variable=self.idle_media_var,
             command=self._toggle_idle_media,
+        ).pack(anchor="w", pady=(4, 0))
+        ttk.Checkbutton(
+            sleep_box,
+            text="USB bağlı değilken / PC kapalıyken iDrive + LCD ışığını kapat",
+            variable=self.usb_sleep_var,
+            command=self._toggle_usb_sleep,
         ).pack(anchor="w", pady=(4, 0))
 
         # SimHub Connect / Disconnect Messages section
@@ -1348,6 +1356,13 @@ class IDriveConfiguratorApp:
                 self.idle_media_var.set(val)
             except ValueError:
                 pass
+        elif line.startswith("OPT:USBSLEEP="):
+            try:
+                val = int(line.split("=", 1)[1]) != 0
+                self.usb_sleep = val
+                self.usb_sleep_var.set(val)
+            except ValueError:
+                pass
         elif line.startswith("OK:SLEEP:"):
             try:
                 val = int(line.split(":", 2)[2]) != 0
@@ -1362,6 +1377,14 @@ class IDriveConfiguratorApp:
                 self.idle_media = val
                 self.idle_media_var.set(val)
                 self.status_var.set("Boşta Medya/Ses modu " + ("açıldı." if val else "kapatıldı."))
+            except ValueError:
+                pass
+        elif line.startswith("OK:USBSLEEP:"):
+            try:
+                val = int(line.split(":", 2)[2]) != 0
+                self.usb_sleep = val
+                self.usb_sleep_var.set(val)
+                self.status_var.set("USB yokken ışık kapatma " + ("açıldı." if val else "kapatıldı."))
             except ValueError:
                 pass
         elif line == "OK:HELLO":
@@ -1422,6 +1445,8 @@ class IDriveConfiguratorApp:
         self._send_cmd(f"$SLEEP:{sleep_flag}", silent=True)
         media_flag = 1 if self.idle_media_var.get() else 0
         self._send_cmd(f"$MEDIA:{media_flag}", silent=True)
+        usb_sleep_flag = 1 if self.usb_sleep_var.get() else 0
+        self._send_cmd(f"$USBSLEEP:{usb_sleep_flag}", silent=True)
         self._sync_custom_msgs_from_vars()
         for mid, (l1, l2) in enumerate(self.custom_msgs):
             self._send_cmd(f"$MSG:{mid}|{l1}|{l2}", silent=True)
@@ -1436,6 +1461,8 @@ class IDriveConfiguratorApp:
         self.idle_sleep_var.set(True)
         self.idle_media = True
         self.idle_media_var.set(True)
+        self.usb_sleep = True
+        self.usb_sleep_var.set(True)
         for mid, _, d1, d2 in CUSTOM_MSG_META:
             self._set_custom_msg_ui(mid, d1, d2)
         self._populate_tree()
@@ -1503,6 +1530,12 @@ class IDriveConfiguratorApp:
         if self.serial_conn and self.serial_conn.is_open:
             self._send_cmd(f"$MEDIA:{val}", silent=True)
 
+    def _toggle_usb_sleep(self):
+        val = 1 if self.usb_sleep_var.get() else 0
+        self.usb_sleep = bool(val)
+        if self.serial_conn and self.serial_conn.is_open:
+            self._send_cmd(f"$USBSLEEP:{val}", silent=True)
+
     def _sanitize_pit_flash_ms(self) -> int:
         try:
             val = int(self.pit_flash_var.get())
@@ -1548,9 +1581,11 @@ class IDriveConfiguratorApp:
         self._update_pit_flash_state(ms)
         sleep_flag = 1 if self.idle_sleep_var.get() else 0
         media_flag = 1 if self.idle_media_var.get() else 0
+        usb_sleep_flag = 1 if self.usb_sleep_var.get() else 0
         if self._send_cmd(f"$PITFLASH:{ms}"):
             self._send_cmd(f"$SLEEP:{sleep_flag}", silent=True)
             self._send_cmd(f"$MEDIA:{media_flag}", silent=True)
+            self._send_cmd(f"$USBSLEEP:{usb_sleep_flag}", silent=True)
             time.sleep(0.01)
             self._send_cmd("$SAVE")
 
@@ -1815,10 +1850,11 @@ class IDriveConfiguratorApp:
             return
         self._sync_custom_msgs_from_vars()
         payload = {
-            "version": 7,
+            "version": 9,
             "pitFlashMs": self._sanitize_pit_flash_ms(),
             "idleSleep": bool(self.idle_sleep_var.get()),
             "idleMedia": bool(self.idle_media_var.get()),
+            "usbSleep": bool(self.usb_sleep_var.get()),
             "customMsgs": [{"l1": l1, "l2": l2} for l1, l2 in self.custom_msgs],
             "bindings": [asdict(b) for b in self.bindings],
         }
@@ -1859,6 +1895,10 @@ class IDriveConfiguratorApp:
             val = bool(payload["idleMedia"])
             self.idle_media = val
             self.idle_media_var.set(val)
+        if "usbSleep" in payload:
+            val = bool(payload["usbSleep"])
+            self.usb_sleep = val
+            self.usb_sleep_var.set(val)
         if isinstance(payload.get("customMsgs"), list):
             for mid, item in enumerate(payload["customMsgs"][: len(CUSTOM_MSG_META)]):
                 if isinstance(item, dict):

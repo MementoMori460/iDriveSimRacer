@@ -28,7 +28,7 @@ HIDMedia_ Media;
 // -----------------------------------------------------------
 #define NUM_SLOTS 30
 #define CONFIG_MAGIC 0x49445232UL // "IDR2"
-#define CONFIG_VERSION 8
+#define CONFIG_VERSION 9
 #define NUM_CUSTOM_MSGS 5
 
 enum ActionType : uint8_t {
@@ -121,6 +121,7 @@ struct ExtraSettings {
   uint16_t pitFlashMs; // 0 = off (solid light), 40..1000 = half-period ms
   uint8_t idleSleep;   // 1 = turn off LCD backlight when SimHub is disconnected
   uint8_t idleMedia;   // 1 = Volume/Media control when SimHub is disconnected
+  uint8_t usbSleep;    // 1 = turn off iDrive & LCD lights when USB host is inactive
 };
 
 enum CustomMsgId : uint8_t {
@@ -178,7 +179,7 @@ const ActionBinding DEFAULT_BINDINGS[NUM_SLOTS] PROGMEM = {
 };
 
 ActionBinding bindings[NUM_SLOTS];
-ExtraSettings extraSettings = {300, 1, 1};
+ExtraSettings extraSettings = {300, 1, 1, 1};
 
 const uint16_t PIT_FLASH_STEPS[] PROGMEM = {
     0, 40, 60, 80, 100, 120, 140, 160, 180, 200, 250, 300, 350, 400, 500, 600, 750, 1000};
@@ -227,6 +228,13 @@ unsigned long pitFlashSaveAt = 0;
 unsigned long wakeUntil = 0;
 bool mediaActive = false;
 unsigned long mediaReleaseAt = 0;
+
+// USB host power / suspend tracking (ATmega32U4)
+uint8_t lastUsbFrame = 0;
+bool seenUsbFrame = false;
+unsigned long lastUsbActiveMs = 0;
+bool usbHostActive = false;
+bool inUsbSleep = false;
 
 // UI State
 int currentControlMode = 2; // Default TC
@@ -372,6 +380,7 @@ void loadDefaultConfig() {
   extraSettings.pitFlashMs = 300;
   extraSettings.idleSleep = 1;
   extraSettings.idleMedia = 1;
+  extraSettings.usbSleep = 1;
 }
 
 void saveConfig() {
@@ -400,22 +409,42 @@ void loadConfig() {
         extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
         extraSettings.idleSleep = extraSettings.idleSleep ? 1 : 0;
         extraSettings.idleMedia = extraSettings.idleMedia ? 1 : 0;
+        extraSettings.usbSleep = extraSettings.usbSleep ? 1 : 0;
         return;
       }
-    } else if (hdr.version == 7) {
+    } else if (hdr.version == 8 || hdr.version == 7) {
       EEPROM.get((int)sizeof(ConfigHeader), bindings);
-      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), extraSettings);
       for (uint8_t i = 0; i < NUM_SLOTS; i++) {
         bindings[i].label[9] = '\0';
       }
-      if (computeFullChecksum(sizeof(ExtraSettings), msgEepromAddr(0)) ==
-          hdr.checksum) {
+      struct OldExtraV8 {
+        uint16_t pitFlashMs;
+        uint8_t idleSleep;
+        uint8_t idleMedia;
+      } oldExt;
+      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldExt);
+      extraSettings.pitFlashMs = oldExt.pitFlashMs;
+      extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
+      extraSettings.idleMedia = oldExt.idleMedia ? 1 : 0;
+      extraSettings.usbSleep = 1;
+      int oldMsgBase =
+          (int)(sizeof(ConfigHeader) + sizeof(bindings) + sizeof(OldExtraV8));
+      if (computeFullChecksum(sizeof(OldExtraV8), oldMsgBase) == hdr.checksum) {
         extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
-        extraSettings.idleSleep = extraSettings.idleSleep ? 1 : 0;
-        extraSettings.idleMedia = extraSettings.idleMedia ? 1 : 0;
-        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
-                 sizeof(ActionBinding));
-        bindings[SLOT_BTN_OPTION].label[9] = '\0';
+        CustomMsg tmpMsgs[NUM_CUSTOM_MSGS];
+        for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
+          EEPROM.get(oldMsgBase + (int)((size_t)i * sizeof(CustomMsg)), tmpMsgs[i]);
+          tmpMsgs[i].l1[16] = '\0';
+          tmpMsgs[i].l2[16] = '\0';
+        }
+        for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
+          EEPROM.put(msgEepromAddr(i), tmpMsgs[i]);
+        }
+        if (hdr.version == 7) {
+          memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
+                   sizeof(ActionBinding));
+          bindings[SLOT_BTN_OPTION].label[9] = '\0';
+        }
         saveConfig();
         return;
       }
@@ -432,6 +461,7 @@ void loadConfig() {
       extraSettings.pitFlashMs = oldExt.pitFlashMs;
       extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
       extraSettings.idleMedia = 1;
+      extraSettings.usbSleep = 1;
       int oldMsgBase =
           (int)(sizeof(ConfigHeader) + sizeof(bindings) + sizeof(OldExtraV6));
       if (computeFullChecksum(sizeof(OldExtraV6), oldMsgBase) == hdr.checksum) {
@@ -461,6 +491,7 @@ void loadConfig() {
       extraSettings.pitFlashMs = oldExt.pitFlashMs;
       extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
       extraSettings.idleMedia = 1;
+      extraSettings.usbSleep = 1;
       for (uint8_t i = 0; i < NUM_SLOTS; i++) {
         bindings[i].label[9] = '\0';
       }
@@ -480,6 +511,7 @@ void loadConfig() {
       extraSettings.pitFlashMs = oldPitFlash;
       extraSettings.idleSleep = 1;
       extraSettings.idleMedia = 1;
+      extraSettings.usbSleep = 1;
       for (uint8_t i = 0; i < NUM_SLOTS; i++) {
         bindings[i].label[9] = '\0';
       }
@@ -507,6 +539,7 @@ void loadConfig() {
         extraSettings.pitFlashMs = 80;
         extraSettings.idleSleep = 1;
         extraSettings.idleMedia = 1;
+        extraSettings.usbSleep = 1;
         writeDefaultMsgsToEEPROM();
         saveConfig();
         return;
@@ -1037,11 +1070,13 @@ void handleCommand(char *line) {
     Serial.print(isGameRunning ? 1 : 0);
     Serial.print(F(",MODE="));
     if (activeMode == MODE_WINDOWS)
-      Serial.println(F("WINDOWS"));
+      Serial.print(F("WINDOWS"));
     else if (activeMode == MODE_SETUP)
-      Serial.println(F("SETUP"));
+      Serial.print(F("SETUP"));
     else
-      Serial.println(F("DRIVE"));
+      Serial.print(F("DRIVE"));
+    Serial.print(F(",USB="));
+    Serial.println(usbHostActive ? 1 : 0);
     return;
   }
 
@@ -1055,6 +1090,8 @@ void handleCommand(char *line) {
     Serial.println(extraSettings.idleSleep);
     Serial.print(F("OPT:MEDIA="));
     Serial.println(extraSettings.idleMedia);
+    Serial.print(F("OPT:USBSLEEP="));
+    Serial.println(extraSettings.usbSleep);
     for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
       CustomMsg m;
       readCustomMsg(i, m);
@@ -1177,6 +1214,13 @@ void handleCommand(char *line) {
     extraSettings.idleMedia = (atoi(line + 7) != 0) ? 1 : 0;
     Serial.print(F("OK:MEDIA:"));
     Serial.println(extraSettings.idleMedia);
+    return;
+  }
+
+  if (strncmp(line, "$USBSLEEP:", 10) == 0) {
+    extraSettings.usbSleep = (atoi(line + 10) != 0) ? 1 : 0;
+    Serial.print(F("OK:USBSLEEP:"));
+    Serial.println(extraSettings.usbSleep);
     return;
   }
 
@@ -1499,10 +1543,49 @@ void handleRotary(uint16_t cur) {
   }
 }
 
+void sendIDriveLight(bool on) {
+  byte lightMsg[2] = {on ? (byte)0xFD : (byte)0x00, 0x00};
+  CAN0.sendMsgBuf(0x202, 0, 2, lightMsg);
+}
+
+bool detectUsbHostActive(unsigned long now) {
+#if defined(USBCON)
+  bool vbusOk = (USBSTA & (1 << VBUS)) != 0;
+  bool hostReady = vbusOk && USBDevice.configured() && !USBDevice.isSuspended();
+  if (!hostReady) {
+    seenUsbFrame = false;
+    return false;
+  }
+  uint8_t frame = UDFNUML;
+  if (!seenUsbFrame) {
+    lastUsbFrame = frame;
+    seenUsbFrame = true;
+    lastUsbActiveMs = now;
+    return true;
+  }
+  if (frame != lastUsbFrame) {
+    lastUsbFrame = frame;
+    lastUsbActiveMs = now;
+  }
+  return (now - lastUsbActiveMs) < 500UL;
+#else
+  (void)now;
+  return true;
+#endif
+}
+
 void pollCAN() {
   if (CAN0.checkReceive() != CAN_MSGAVAIL)
     return;
   CAN0.readMsgBuf(&rxId, &len, rxBuf);
+
+  if (inUsbSleep) {
+    // Keep iDrive dark if bumped while PC/USB is off or suspended
+    if (rxId == 0x5E7 || rxId == 0x267 || rxId == 0x264) {
+      sendIDriveLight(false);
+    }
+    return;
+  }
 
   if (rxId == 0x5E7 && len >= 5 && rxBuf[4] != 0x01) {
     byte resp[] = {0x1D, 0xE1, 0x00, 0xF0, 0xFF, 0x7F, 0xDE, rxBuf[3]};
@@ -1596,15 +1679,24 @@ void setup() {
   loadConfig();
 
   lcd.begin(16, 2);
-  lcd.backlight();
-  backlightOn = true;
-  {
+#if defined(USBCON)
+  bool initialVbus = (USBSTA & (1 << VBUS)) != 0;
+#else
+  bool initialVbus = true;
+#endif
+  bool initialSleep = (extraSettings.usbSleep == 1 && !initialVbus);
+  if (!initialSleep) {
+    lcd.backlight();
+    backlightOn = true;
     CustomMsg bootMsg;
     readCustomMsg(MSG_BOOT, bootMsg);
     writeLCDRow(0, bootMsg.l1);
     writeLCDRow(1, bootMsg.l2);
+    delay(1200);
+  } else {
+    lcd.noBacklight();
+    backlightOn = false;
   }
-  delay(1200);
 
   Keyboard.begin();
   Gamepad.begin();
@@ -1615,10 +1707,18 @@ void setup() {
   }
   CAN0.setMode(MCP_NORMAL);
 
-  byte wake[] = {0xFD, 0x00};
-  CAN0.sendMsgBuf(0x202, 0, 2, wake);
-
-  updateLCD();
+  usbHostActive = detectUsbHostActive(millis());
+  inUsbSleep = (extraSettings.usbSleep == 1 && !usbHostActive);
+  if (!inUsbSleep) {
+    byte keepAlive[] = {0x63};
+    CAN0.sendMsgBuf(0x563, 0, 1, keepAlive);
+    sendIDriveLight(true);
+    updateLCD();
+  } else {
+    sendIDriveLight(false);
+    lcd.noBacklight();
+    backlightOn = false;
+  }
 }
 
 void loop() {
@@ -1626,6 +1726,41 @@ void loop() {
   updateActiveTaps();
 
   unsigned long now = millis();
+  usbHostActive = detectUsbHostActive(now);
+  bool nowUsbSleep = (extraSettings.usbSleep == 1 && !usbHostActive);
+  if (nowUsbSleep != inUsbSleep) {
+    inUsbSleep = nowUsbSleep;
+    if (inUsbSleep) {
+      stopHold(heldStickSlot);
+      stopHold(heldBtnSlot);
+      if (mediaActive) {
+        mediaActive = false;
+        Media.release();
+      }
+      isSimHubConnected = false;
+      isGameRunning = false;
+      gamePit = 0;
+      gameRPM = 0;
+      navPressed = false;
+      modeBlinkUntil = 0;
+      pitFlashPreviewUntil = 0;
+      messageTimer = 0;
+      wakeUntil = 0;
+      sendIDriveLight(false);
+      lcd.noBacklight();
+      backlightOn = false;
+    } else {
+      byte keepAlive[] = {0x63};
+      CAN0.sendMsgBuf(0x563, 0, 1, keepAlive);
+      sendIDriveLight(true);
+      lastKeepAlive = now;
+      wakeUntil = now + 5000UL;
+      lcd.backlight();
+      backlightOn = true;
+      updateLCD();
+    }
+  }
+
   if (mediaActive && (long)(now - mediaReleaseAt) >= 0) {
     mediaActive = false;
     Media.release();
@@ -1646,8 +1781,14 @@ void loop() {
     saveConfig();
   }
 
-  // Backlight management: mode blink, pit flash preview, shift light, or pit limiter flash
-  if (modeBlinkUntil > 0) {
+  // Backlight management: USB off sleep, mode blink, pit flash preview, shift light, or pit limiter flash
+  if (inUsbSleep) {
+    if (backlightOn) {
+      lcd.noBacklight();
+      backlightOn = false;
+      flashPhaseOn = true;
+    }
+  } else if (modeBlinkUntil > 0) {
     if ((long)(now - modeBlinkUntil) >= 0) {
       modeBlinkUntil = 0;
       lcd.backlight();
@@ -1711,13 +1852,12 @@ void loop() {
     }
   }
 
-  // CAN Keep Alive (every 1s)
-  if (now - lastKeepAlive > 1000UL) {
+  // CAN Keep Alive (every 1s, only while not in USB sleep)
+  if (!inUsbSleep && (now - lastKeepAlive > 1000UL)) {
     lastKeepAlive = now;
     byte keepAlive[] = {0x63};
     CAN0.sendMsgBuf(0x563, 0, 1, keepAlive);
-    byte lightMsg[] = {0xFD, 0x00};
-    CAN0.sendMsgBuf(0x202, 0, 2, lightMsg);
+    sendIDriveLight(true);
   }
 
   // Temporary LCD message expiry
@@ -1728,7 +1868,7 @@ void loop() {
 
   // Periodic LCD refresh
   static unsigned long lastRefresh = 0;
-  if (now - lastRefresh >= 150UL) {
+  if (!inUsbSleep && (now - lastRefresh >= 150UL)) {
     lastRefresh = now;
     updateLCD();
   }
