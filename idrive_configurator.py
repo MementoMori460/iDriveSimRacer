@@ -28,6 +28,7 @@ MOD_ALT = 0x04
 MOD_GUI = 0x08
 
 FLAG_HOLD = 0x01
+FLAG_BOTH_EDGES = 0x02
 
 ACTION_TYPE_NAMES = {
     ACT_KEY: "Klavye / Özel Kombinasyon",
@@ -216,10 +217,16 @@ class ActionBinding:
         if self.type == ACT_NONE:
             return "Devre Dışı"
         if self.type == ACT_INTERNAL:
-            return INTERNAL_CODE_TO_NAME.get(self.code, f"Dahili #{self.code}")
+            edge = " [Aç/Kapa Darbe]" if (self.flags & FLAG_BOTH_EDGES) else ""
+            return INTERNAL_CODE_TO_NAME.get(self.code, f"Dahili #{self.code}") + edge
+        if self.flags & FLAG_HOLD:
+            mode_tag = " [Basılı Tut]"
+        elif self.flags & FLAG_BOTH_EDGES:
+            mode_tag = " [Aç/Kapa Darbe]"
+        else:
+            mode_tag = ""
         if self.type == ACT_GAMEPAD:
-            hold = " [Basılı Tut]" if (self.flags & FLAG_HOLD) else ""
-            return f"Gamepad Buton {self.code}{hold}"
+            return f"Gamepad Buton {self.code}{mode_tag}"
         # ACT_KEY
         parts = []
         if self.modifiers & MOD_CTRL:
@@ -232,8 +239,7 @@ class ActionBinding:
             parts.append("Win")
         key_name = CODE_TO_KEY_LABEL.get(self.code, f"Kod 0x{self.code:02X}")
         parts.append(key_name)
-        hold = " [Basılı Tut]" if (self.flags & FLAG_HOLD) else ""
-        return " + ".join(parts) + hold
+        return " + ".join(parts) + mode_tag
 
     def to_set_command(self, slot_idx: int) -> str:
         clean_label = sanitize_lcd_label(self.label)
@@ -312,6 +318,12 @@ SLOT_META: List[Tuple[int, str, str]] = [
     (27, "Genel Tuşlar", "NAV Tuşu (Uzun Basım 0.6s)"),
     (28, "Genel Tuşlar", "OPTION Tuşu"),
     (29, "Genel Tuşlar", "BACK Tuşu"),
+    (30, "Harici Panel", "Switch 1 (D6)"),
+    (31, "Harici Panel", "Switch 2 (D7)"),
+    (32, "Harici Panel", "Switch 3 (D8 - USB Kapatma)"),
+    (33, "Harici Panel", "Buton 1 (A0)"),
+    (34, "Harici Panel", "Buton 2 (A1)"),
+    (35, "Harici Panel", "Buton 3 (A2)"),
 ]
 
 DEFAULT_BINDINGS: List[ActionBinding] = [
@@ -345,6 +357,12 @@ DEFAULT_BINDINGS: List[ActionBinding] = [
     ActionBinding(ACT_KEY, MOD_SHIFT, ord("i"), 0, "IGNITION"),
     ActionBinding(ACT_INTERNAL, 0, 9, 0, ""),
     ActionBinding(ACT_KEY, 0, 0xB1, FLAG_HOLD, "PAUSE"),
+    ActionBinding(ACT_KEY, MOD_SHIFT, ord("i"), FLAG_BOTH_EDGES, "IGNITION"),
+    ActionBinding(ACT_KEY, 0, ord("l"), FLAG_BOTH_EDGES, "LIGHTS"),
+    ActionBinding(ACT_KEY, MOD_ALT, ord("w"), FLAG_BOTH_EDGES, "WIPERS"),
+    ActionBinding(ACT_KEY, 0, ord("s"), FLAG_HOLD, "STARTER"),
+    ActionBinding(ACT_KEY, MOD_ALT, ord("l"), 0, "PIT LIM"),
+    ActionBinding(ACT_KEY, 0, ord("f"), 0, "FLASH"),
 ]
 
 
@@ -377,6 +395,12 @@ def build_gamepad_preset() -> List[ActionBinding]:
     b[27] = ActionBinding(ACT_GAMEPAD, 0, 20, 0, "IGNITION")
     b[28] = ActionBinding(ACT_INTERNAL, 0, 9, 0, "")
     b[29] = ActionBinding(ACT_GAMEPAD, 0, 22, FLAG_HOLD, "PAUSE")
+    b[30] = ActionBinding(ACT_GAMEPAD, 0, 23, FLAG_HOLD, "SW1 D6")
+    b[31] = ActionBinding(ACT_GAMEPAD, 0, 24, FLAG_HOLD, "SW2 D7")
+    b[32] = ActionBinding(ACT_GAMEPAD, 0, 25, FLAG_HOLD, "SW3 D8")
+    b[33] = ActionBinding(ACT_GAMEPAD, 0, 26, FLAG_HOLD, "BTN1 A0")
+    b[34] = ActionBinding(ACT_GAMEPAD, 0, 27, 0, "BTN2 A1")
+    b[35] = ActionBinding(ACT_GAMEPAD, 0, 28, 0, "BTN3 A2")
     return b
 
 
@@ -760,7 +784,7 @@ class IDriveConfiguratorApp:
 
         hdr_row = tk.Frame(left, bg=self.CARD)
         hdr_row.pack(fill=tk.X, pady=(0, 6))
-        tk.Label(hdr_row, text="iDrive Girişleri (30 Slot)", bg=self.CARD, fg=self.FG, font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT)
+        tk.Label(hdr_row, text="iDrive & Harici Girişler (36 Slot)", bg=self.CARD, fg=self.FG, font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT)
 
         self.mon_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -895,11 +919,14 @@ class IDriveConfiguratorApp:
         self.opt_frame.pack(fill=tk.X, pady=(10, 8))
 
         tk.Label(self.opt_frame, text="Basma Davranışı:", bg=self.CARD, fg=self.FG, font=("Segoe UI", 9, "bold")).pack(anchor="w")
-        hold_row = tk.Frame(self.opt_frame, bg=self.CARD)
-        hold_row.pack(fill=tk.X, pady=(2, 8))
-        self.hold_var = tk.BooleanVar(value=False)
-        ttk.Radiobutton(hold_row, text="Tek Basım (Tap)", variable=self.hold_var, value=False).pack(side=tk.LEFT, padx=(0, 12))
-        ttk.Radiobutton(hold_row, text="Basılı Tut (Hold)", variable=self.hold_var, value=True).pack(side=tk.LEFT)
+        hold_row1 = tk.Frame(self.opt_frame, bg=self.CARD)
+        hold_row1.pack(fill=tk.X, pady=(2, 2))
+        hold_row2 = tk.Frame(self.opt_frame, bg=self.CARD)
+        hold_row2.pack(fill=tk.X, pady=(0, 8))
+        self.behavior_var = tk.IntVar(value=0)
+        ttk.Radiobutton(hold_row1, text="Tek Basım (Tap)", variable=self.behavior_var, value=0).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Radiobutton(hold_row1, text="Basılı Tut (Hold)", variable=self.behavior_var, value=FLAG_HOLD).pack(side=tk.LEFT)
+        ttk.Radiobutton(hold_row2, text="Switch Aç/Kapa (Çift Darbe)", variable=self.behavior_var, value=FLAG_BOTH_EDGES).pack(side=tk.LEFT)
 
         tk.Label(self.opt_frame, text="LCD Uyarı Etiketi (max 9 ASCII, boş=sessiz):", bg=self.CARD, fg=self.FG, font=("Segoe UI", 9, "bold")).pack(anchor="w")
         self.label_var = tk.StringVar()
@@ -1321,7 +1348,7 @@ class IDriveConfiguratorApp:
             if line == "CFG:END":
                 self._populate_tree()
                 self._load_slot_into_editor(self.selected_slot)
-                self.status_var.set("Arduino üzerindeki 30 tuş ayarı başarıyla okundu.")
+                self.status_var.set(f"Arduino üzerindeki {len(self.bindings)} tuş ayarı başarıyla okundu.")
             else:
                 parsed = parse_cfg_line(line)
                 if parsed:
@@ -1655,7 +1682,12 @@ class IDriveConfiguratorApp:
         else:
             self.int_var.set(INTERNAL_ACTIONS[0][1])
 
-        self.hold_var.set(bool(b.flags & FLAG_HOLD))
+        if b.flags & FLAG_HOLD:
+            self.behavior_var.set(FLAG_HOLD)
+        elif b.flags & FLAG_BOTH_EDGES:
+            self.behavior_var.set(FLAG_BOTH_EDGES)
+        else:
+            self.behavior_var.set(0)
         self.label_var.set(b.label)
         self._update_editor_visibility()
 
@@ -1676,7 +1708,7 @@ class IDriveConfiguratorApp:
         act_type = NAME_TO_ACTION_TYPE.get(self.act_type_var.get(), ACT_NONE)
         mods = 0
         code = 0
-        flags = FLAG_HOLD if self.hold_var.get() else 0
+        flags = int(self.behavior_var.get())
 
         if act_type == ACT_KEY:
             if self.mod_ctrl.get():
@@ -1695,7 +1727,7 @@ class IDriveConfiguratorApp:
                 code = 1
         elif act_type == ACT_INTERNAL:
             code = INTERNAL_NAME_TO_CODE.get(self.int_var.get(), 1)
-            flags = 0
+            flags = FLAG_BOTH_EDGES if (flags & FLAG_BOTH_EDGES) else 0
 
         label = sanitize_lcd_label(self.label_var.get())
         self.label_var.set(label)
@@ -1850,7 +1882,7 @@ class IDriveConfiguratorApp:
             return
         self._sync_custom_msgs_from_vars()
         payload = {
-            "version": 9,
+            "version": 10,
             "pitFlashMs": self._sanitize_pit_flash_ms(),
             "idleSleep": bool(self.idle_sleep_var.get()),
             "idleMedia": bool(self.idle_media_var.get()),
@@ -1872,10 +1904,10 @@ class IDriveConfiguratorApp:
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
         raw_list = payload.get("bindings", [])
-        if len(raw_list) != len(SLOT_META):
-            messagebox.showerror("Hatalı Dosya", "Profil 30 slot içermiyor.")
+        if len(raw_list) not in (30, len(SLOT_META)):
+            messagebox.showerror("Hatalı Dosya", f"Profil 30 veya {len(SLOT_META)} slot içermiyor.")
             return
-        self.bindings = [
+        loaded_bindings = [
             ActionBinding(
                 type=int(item["type"]),
                 modifiers=int(item["modifiers"]),
@@ -1885,6 +1917,9 @@ class IDriveConfiguratorApp:
             )
             for item in raw_list
         ]
+        if len(loaded_bindings) < len(SLOT_META):
+            loaded_bindings.extend(copy.deepcopy(DEFAULT_BINDINGS[len(loaded_bindings) :]))
+        self.bindings = loaded_bindings
         if "pitFlashMs" in payload:
             self._update_pit_flash_state(int(payload["pitFlashMs"]))
         if "idleSleep" in payload:
@@ -1962,11 +1997,12 @@ class IDriveConfiguratorApp:
 # AUTOMATED SELF-TEST & ENTRYPOINT
 # ---------------------------------------------------------------------------
 def run_selftest() -> int:
-    assert len(SLOT_META) == 30
-    assert len(DEFAULT_BINDINGS) == 30
+    assert len(SLOT_META) == 36
+    assert len(DEFAULT_BINDINGS) == 36
     preset = build_gamepad_preset()
-    assert len(preset) == 30
+    assert len(preset) == 36
     assert preset[0].type == ACT_GAMEPAD and preset[0].code == 1
+    assert "Aç/Kapa Darbe" in DEFAULT_BINDINGS[30].format_summary()
 
     # Round-trip CFG line parsing & $SET command formatting
     for idx, binding in enumerate(DEFAULT_BINDINGS):
@@ -2000,7 +2036,7 @@ def run_selftest() -> int:
     root.withdraw()
     app = IDriveConfiguratorApp(root)
     root.update_idletasks()
-    assert len(app.tree.get_children()) == 30
+    assert len(app.tree.get_children()) == 36
     assert len(app.notebook.tabs()) == 4
     app._handle_serial_line("OPT:PITFLASH=250")
     assert app.pit_flash_ms == 250
@@ -2012,6 +2048,10 @@ def run_selftest() -> int:
     assert app.idle_media is False
     app._handle_serial_line("OPT:MEDIA=1")
     assert app.idle_media is True
+    app._handle_serial_line("OPT:USBSLEEP=0")
+    assert app.usb_sleep is False
+    app._handle_serial_line("OPT:USBSLEEP=1")
+    assert app.usb_sleep is True
     app._handle_serial_line("MSG:3|YARISA HAZIR|BOMBA GIBI")
     assert app.custom_msgs[3] == ("YARISA HAZIR", "BOMBA GIBI")
     app._on_close()

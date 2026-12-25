@@ -18,6 +18,11 @@
 #define I2C_ADDR 0x27
 const int SPI_CS_PIN = 9;
 
+#define EXT_INPUT_COUNT 6
+const uint8_t EXT_PINS[EXT_INPUT_COUNT] = {6, 7, 8, A0, A1, A2};
+const unsigned long EXT_DEBOUNCE_MS = 30UL;
+#define EXT_USB_KILL_INDEX 2 // Switch 3 (D8): LOW = ON (active), HIGH = OFF (full USB & system shutdown)
+
 LiquidCrystal_Soft lcd(I2C_ADDR, SDA_PIN, SCL_PIN);
 MCP_CAN CAN0(SPI_CS_PIN);
 HIDGamepad_ Gamepad;
@@ -26,9 +31,9 @@ HIDMedia_ Media;
 // -----------------------------------------------------------
 // ACTION BINDING & EEPROM CONFIGURATION
 // -----------------------------------------------------------
-#define NUM_SLOTS 30
+#define NUM_SLOTS 36
 #define CONFIG_MAGIC 0x49445232UL // "IDR2"
-#define CONFIG_VERSION 9
+#define CONFIG_VERSION 10
 #define NUM_CUSTOM_MSGS 5
 
 enum ActionType : uint8_t {
@@ -46,7 +51,8 @@ enum ModifierMask : uint8_t {
 };
 
 enum BindingFlags : uint8_t {
-  FLAG_HOLD = 0x01
+  FLAG_HOLD = 0x01,
+  FLAG_BOTH_EDGES = 0x02
 };
 
 enum InternalAction : uint8_t {
@@ -99,7 +105,13 @@ enum SlotIndex : uint8_t {
   SLOT_BTN_NAV_SHORT = 26,
   SLOT_BTN_NAV_LONG = 27,
   SLOT_BTN_OPTION = 28,
-  SLOT_BTN_BACK = 29
+  SLOT_BTN_BACK = 29,
+  SLOT_EXT_SW1 = 30,  // D6
+  SLOT_EXT_SW2 = 31,  // D7
+  SLOT_EXT_SW3 = 32,  // D8
+  SLOT_EXT_BTN1 = 33, // A0
+  SLOT_EXT_BTN2 = 34, // A1
+  SLOT_EXT_BTN3 = 35  // A2
 };
 
 struct ActionBinding {
@@ -174,8 +186,14 @@ const ActionBinding DEFAULT_BINDINGS[NUM_SLOTS] PROGMEM = {
     {ACT_INTERNAL, 0, INT_SELECT_BIAS, 0, ""},        // 25: Button RADIO
     {ACT_INTERNAL, 0, INT_SELECT_MAP, 0, ""},         // 26: Button NAV Short
     {ACT_KEY, MOD_SHIFT, 'i', 0, "IGNITION"},         // 27: Button NAV Long
-    {ACT_INTERNAL, 0, INT_CYCLE_MODE, 0, ""},         // 28: Button OPTION
-    {ACT_KEY, 0, KEY_ESC, FLAG_HOLD, "PAUSE"}         // 29: Button BACK
+    {ACT_INTERNAL, 0, INT_CYCLE_MODE, 0, ""},              // 28: Button OPTION
+    {ACT_KEY, 0, KEY_ESC, FLAG_HOLD, "PAUSE"},               // 29: Button BACK
+    {ACT_KEY, MOD_SHIFT, 'i', FLAG_BOTH_EDGES, "IGNITION"},  // 30: Switch 1 (D6)
+    {ACT_KEY, 0, 'l', FLAG_BOTH_EDGES, "LIGHTS"},            // 31: Switch 2 (D7)
+    {ACT_KEY, MOD_ALT, 'w', FLAG_BOTH_EDGES, "WIPERS"},      // 32: Switch 3 (D8)
+    {ACT_KEY, 0, 's', FLAG_HOLD, "STARTER"},                 // 33: Button 1 (A0)
+    {ACT_KEY, MOD_ALT, 'l', 0, "PIT LIM"},                   // 34: Button 2 (A1)
+    {ACT_KEY, 0, 'f', 0, "FLASH"}                            // 35: Button 3 (A2)
 };
 
 ActionBinding bindings[NUM_SLOTS];
@@ -235,6 +253,9 @@ bool seenUsbFrame = false;
 unsigned long lastUsbActiveMs = 0;
 bool usbHostActive = false;
 bool inUsbSleep = false;
+bool manualUsbKill = false;
+bool waitingUsbReattach = false;
+unsigned long usbReattachStartedMs = 0;
 
 // UI State
 int currentControlMode = 2; // Default TC
@@ -244,6 +265,11 @@ unsigned long messageTimer = 0;
 unsigned long animationTimer = 0;
 bool animRight = true;
 char prevRow[2][17] = {"", ""};
+uint8_t loadedCharset = 0; // 0 = none, 1 = EQ vertical bars, 2 = RPM horizontal bar
+uint8_t eqCur[16] = {0};
+uint8_t eqTarget[16] = {0};
+uint8_t eqTick = 0;
+uint16_t eqRng = 0xACE1u;
 
 // Input timing & hold tracking
 unsigned long lastMenuCycle = 0;
@@ -255,6 +281,10 @@ bool navLongFired = false;
 byte stickLatchedDir = 0;
 int8_t heldStickSlot = -1;
 int8_t heldBtnSlot = -1;
+uint8_t extLastRaw[EXT_INPUT_COUNT];
+uint8_t extStableState[EXT_INPUT_COUNT];
+unsigned long extLastChangeMs[EXT_INPUT_COUNT];
+int8_t extHeldSlot[EXT_INPUT_COUNT] = {-1, -1, -1, -1, -1, -1};
 bool monitorEnabled = false;
 
 struct ActiveTap {
@@ -307,10 +337,11 @@ uint16_t stepPitFlash(uint16_t cur, bool inc) {
   }
 }
 
-uint16_t computeBindingsChecksum() {
+uint16_t computeBindingsChecksumN(uint8_t slotCount) {
   uint16_t sum = 0x5A3C;
   const uint8_t *raw = (const uint8_t *)bindings;
-  for (size_t i = 0; i < sizeof(bindings); i++) {
+  size_t byteCount = (size_t)slotCount * sizeof(ActionBinding);
+  for (size_t i = 0; i < byteCount; i++) {
     sum = (uint16_t)((sum << 1) | (sum >> 15));
     sum ^= raw[i];
     sum += (uint16_t)(raw[i] + i);
@@ -318,13 +349,14 @@ uint16_t computeBindingsChecksum() {
   return sum;
 }
 
-uint16_t computeChecksumWithExtra(size_t extraBytes) {
-  uint16_t sum = computeBindingsChecksum();
+uint16_t computeChecksumWithExtraN(uint8_t slotCount, size_t extraBytes) {
+  uint16_t sum = computeBindingsChecksumN(slotCount);
   const uint8_t *ext = (const uint8_t *)&extraSettings;
+  size_t bindingsBytes = (size_t)slotCount * sizeof(ActionBinding);
   for (size_t i = 0; i < extraBytes; i++) {
     sum = (uint16_t)((sum << 1) | (sum >> 15));
     sum ^= ext[i];
-    sum += (uint16_t)(ext[i] + sizeof(bindings) + i);
+    sum += (uint16_t)(ext[i] + bindingsBytes + i);
   }
   return sum;
 }
@@ -354,9 +386,10 @@ void writeDefaultMsgsToEEPROM() {
   }
 }
 
-uint16_t computeFullChecksum(size_t extraBytes, int msgBaseAddr) {
-  uint16_t sum = computeChecksumWithExtra(extraBytes);
-  size_t baseOffset = sizeof(bindings) + extraBytes;
+uint16_t computeFullChecksumN(uint8_t slotCount, size_t extraBytes,
+                              int msgBaseAddr) {
+  uint16_t sum = computeChecksumWithExtraN(slotCount, extraBytes);
+  size_t baseOffset = (size_t)slotCount * sizeof(ActionBinding) + extraBytes;
   for (uint8_t idx = 0; idx < NUM_CUSTOM_MSGS; idx++) {
     CustomMsg m;
     EEPROM.get(msgBaseAddr + (int)((size_t)idx * sizeof(CustomMsg)), m);
@@ -388,7 +421,8 @@ void saveConfig() {
   hdr.magic = CONFIG_MAGIC;
   hdr.version = CONFIG_VERSION;
   hdr.count = NUM_SLOTS;
-  hdr.checksum = computeFullChecksum(sizeof(ExtraSettings), msgEepromAddr(0));
+  hdr.checksum =
+      computeFullChecksumN(NUM_SLOTS, sizeof(ExtraSettings), msgEepromAddr(0));
   EEPROM.put(0, hdr);
   EEPROM.put((int)sizeof(ConfigHeader), bindings);
   EEPROM.put((int)(sizeof(ConfigHeader) + sizeof(bindings)), extraSettings);
@@ -397,150 +431,53 @@ void saveConfig() {
 void loadConfig() {
   ConfigHeader hdr;
   EEPROM.get(0, hdr);
-  if (hdr.magic == CONFIG_MAGIC && hdr.count == NUM_SLOTS) {
-    if (hdr.version == CONFIG_VERSION) {
+  if (hdr.magic == CONFIG_MAGIC) {
+    if (hdr.version == CONFIG_VERSION && hdr.count == NUM_SLOTS) {
       EEPROM.get((int)sizeof(ConfigHeader), bindings);
       EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), extraSettings);
       for (uint8_t i = 0; i < NUM_SLOTS; i++) {
         bindings[i].label[9] = '\0';
       }
-      if (computeFullChecksum(sizeof(ExtraSettings), msgEepromAddr(0)) ==
-          hdr.checksum) {
+      if (computeFullChecksumN(NUM_SLOTS, sizeof(ExtraSettings),
+                               msgEepromAddr(0)) == hdr.checksum) {
         extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
         extraSettings.idleSleep = extraSettings.idleSleep ? 1 : 0;
         extraSettings.idleMedia = extraSettings.idleMedia ? 1 : 0;
         extraSettings.usbSleep = extraSettings.usbSleep ? 1 : 0;
         return;
       }
-    } else if (hdr.version == 8 || hdr.version == 7) {
-      EEPROM.get((int)sizeof(ConfigHeader), bindings);
-      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
+    } else if (hdr.version == 9 && hdr.count == 30) {
+      const uint8_t OLD_SLOTS = 30;
+      for (uint8_t i = 0; i < OLD_SLOTS; i++) {
+        EEPROM.get((int)(sizeof(ConfigHeader) +
+                         (size_t)i * sizeof(ActionBinding)),
+                   bindings[i]);
         bindings[i].label[9] = '\0';
       }
-      struct OldExtraV8 {
-        uint16_t pitFlashMs;
-        uint8_t idleSleep;
-        uint8_t idleMedia;
-      } oldExt;
-      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldExt);
-      extraSettings.pitFlashMs = oldExt.pitFlashMs;
-      extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
-      extraSettings.idleMedia = oldExt.idleMedia ? 1 : 0;
-      extraSettings.usbSleep = 1;
-      int oldMsgBase =
-          (int)(sizeof(ConfigHeader) + sizeof(bindings) + sizeof(OldExtraV8));
-      if (computeFullChecksum(sizeof(OldExtraV8), oldMsgBase) == hdr.checksum) {
+      int oldExtraAddr =
+          (int)(sizeof(ConfigHeader) + (size_t)OLD_SLOTS * sizeof(ActionBinding));
+      EEPROM.get(oldExtraAddr, extraSettings);
+      int oldMsgBase = oldExtraAddr + (int)sizeof(ExtraSettings);
+      if (computeFullChecksumN(OLD_SLOTS, sizeof(ExtraSettings), oldMsgBase) ==
+          hdr.checksum) {
         extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
+        extraSettings.idleSleep = extraSettings.idleSleep ? 1 : 0;
+        extraSettings.idleMedia = extraSettings.idleMedia ? 1 : 0;
+        extraSettings.usbSleep = extraSettings.usbSleep ? 1 : 0;
         CustomMsg tmpMsgs[NUM_CUSTOM_MSGS];
         for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
-          EEPROM.get(oldMsgBase + (int)((size_t)i * sizeof(CustomMsg)), tmpMsgs[i]);
+          EEPROM.get(oldMsgBase + (int)((size_t)i * sizeof(CustomMsg)),
+                     tmpMsgs[i]);
           tmpMsgs[i].l1[16] = '\0';
           tmpMsgs[i].l2[16] = '\0';
+        }
+        for (uint8_t i = OLD_SLOTS; i < NUM_SLOTS; i++) {
+          memcpy_P(&bindings[i], &DEFAULT_BINDINGS[i], sizeof(ActionBinding));
+          bindings[i].label[9] = '\0';
         }
         for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
           EEPROM.put(msgEepromAddr(i), tmpMsgs[i]);
         }
-        if (hdr.version == 7) {
-          memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
-                   sizeof(ActionBinding));
-          bindings[SLOT_BTN_OPTION].label[9] = '\0';
-        }
-        saveConfig();
-        return;
-      }
-    } else if (hdr.version == 6) {
-      EEPROM.get((int)sizeof(ConfigHeader), bindings);
-      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
-        bindings[i].label[9] = '\0';
-      }
-      struct OldExtraV6 {
-        uint16_t pitFlashMs;
-        uint8_t idleSleep;
-      } oldExt;
-      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldExt);
-      extraSettings.pitFlashMs = oldExt.pitFlashMs;
-      extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
-      extraSettings.idleMedia = 1;
-      extraSettings.usbSleep = 1;
-      int oldMsgBase =
-          (int)(sizeof(ConfigHeader) + sizeof(bindings) + sizeof(OldExtraV6));
-      if (computeFullChecksum(sizeof(OldExtraV6), oldMsgBase) == hdr.checksum) {
-        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
-        CustomMsg tmpMsgs[NUM_CUSTOM_MSGS];
-        for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
-          EEPROM.get(oldMsgBase + (int)((size_t)i * sizeof(CustomMsg)), tmpMsgs[i]);
-          tmpMsgs[i].l1[16] = '\0';
-          tmpMsgs[i].l2[16] = '\0';
-        }
-        for (uint8_t i = 0; i < NUM_CUSTOM_MSGS; i++) {
-          EEPROM.put(msgEepromAddr(i), tmpMsgs[i]);
-        }
-        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
-                 sizeof(ActionBinding));
-        bindings[SLOT_BTN_OPTION].label[9] = '\0';
-        saveConfig();
-        return;
-      }
-    } else if (hdr.version == 5) {
-      EEPROM.get((int)sizeof(ConfigHeader), bindings);
-      struct OldExtraV5 {
-        uint16_t pitFlashMs;
-        uint8_t idleSleep;
-      } oldExt;
-      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldExt);
-      extraSettings.pitFlashMs = oldExt.pitFlashMs;
-      extraSettings.idleSleep = oldExt.idleSleep ? 1 : 0;
-      extraSettings.idleMedia = 1;
-      extraSettings.usbSleep = 1;
-      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
-        bindings[i].label[9] = '\0';
-      }
-      if (computeChecksumWithExtra(sizeof(OldExtraV5)) == hdr.checksum) {
-        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
-        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
-                 sizeof(ActionBinding));
-        bindings[SLOT_BTN_OPTION].label[9] = '\0';
-        writeDefaultMsgsToEEPROM();
-        saveConfig();
-        return;
-      }
-    } else if (hdr.version == 4) {
-      EEPROM.get((int)sizeof(ConfigHeader), bindings);
-      uint16_t oldPitFlash = 80;
-      EEPROM.get((int)(sizeof(ConfigHeader) + sizeof(bindings)), oldPitFlash);
-      extraSettings.pitFlashMs = oldPitFlash;
-      extraSettings.idleSleep = 1;
-      extraSettings.idleMedia = 1;
-      extraSettings.usbSleep = 1;
-      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
-        bindings[i].label[9] = '\0';
-      }
-      if (computeChecksumWithExtra(sizeof(uint16_t)) == hdr.checksum) {
-        extraSettings.pitFlashMs = sanitizePitFlashMs(extraSettings.pitFlashMs);
-        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
-                 sizeof(ActionBinding));
-        bindings[SLOT_BTN_OPTION].label[9] = '\0';
-        writeDefaultMsgsToEEPROM();
-        saveConfig();
-        return;
-      }
-    } else if (hdr.version == 3 || hdr.version == 2) {
-      EEPROM.get((int)sizeof(ConfigHeader), bindings);
-      for (uint8_t i = 0; i < NUM_SLOTS; i++) {
-        bindings[i].label[9] = '\0';
-      }
-      if (computeBindingsChecksum() == hdr.checksum) {
-        if (hdr.version == 2) {
-          bindings[SLOT_BTN_BACK].flags |= FLAG_HOLD;
-        }
-        memcpy_P(&bindings[SLOT_BTN_OPTION], &DEFAULT_BINDINGS[SLOT_BTN_OPTION],
-                 sizeof(ActionBinding));
-        bindings[SLOT_BTN_OPTION].label[9] = '\0';
-        extraSettings.pitFlashMs = 80;
-        extraSettings.idleSleep = 1;
-        extraSettings.idleMedia = 1;
-        extraSettings.usbSleep = 1;
-        writeDefaultMsgsToEEPROM();
         saveConfig();
         return;
       }
@@ -577,6 +514,132 @@ void writeLCDRow(uint8_t row, const char *text) {
     lcd.print(padded);
     memcpy(prevRow[row], padded, 17);
   }
+}
+
+void writeLCDRawRow(uint8_t row, const uint8_t buf[16]) {
+  if (row >= 2)
+    return;
+  if (memcmp(buf, prevRow[row], 16) != 0) {
+    lcd.setCursor(0, row);
+    for (uint8_t i = 0; i < 16; i++) {
+      lcd.write(buf[i]);
+    }
+    memcpy(prevRow[row], buf, 16);
+    prevRow[row][16] = '\0';
+  }
+}
+
+void loadEqCharset() {
+  if (loadedCharset == 1)
+    return;
+  uint8_t glyph[8];
+  for (uint8_t h = 1; h <= 7; h++) {
+    for (uint8_t r = 0; r < 8; r++) {
+      glyph[r] = (r >= (8 - h)) ? 0x1F : 0x00;
+    }
+    lcd.createChar(h, glyph);
+  }
+  loadedCharset = 1;
+}
+
+void loadRpmCharset() {
+  if (loadedCharset == 2)
+    return;
+  uint8_t glyph[8];
+  for (uint8_t w = 1; w <= 5; w++) {
+    uint8_t mask = (uint8_t)(0x1Fu << (5 - w)) & 0x1Fu;
+    glyph[0] = 0x00;
+    glyph[7] = 0x00;
+    for (uint8_t r = 1; r <= 6; r++) {
+      glyph[r] = mask;
+    }
+    lcd.createChar(w, glyph);
+  }
+  uint8_t dot[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00};
+  lcd.createChar(6, dot);
+  loadedCharset = 2;
+}
+
+uint8_t eqNextRand() {
+  uint16_t lsb = eqRng & 1u;
+  eqRng >>= 1;
+  if (lsb)
+    eqRng ^= 0xB400u;
+  return (uint8_t)(eqRng & 0xFFu);
+}
+
+void renderWindowsEq() {
+  loadEqCharset();
+  eqTick++;
+  if ((eqTick % 3) == 0) {
+    uint8_t phase = eqTick >> 2;
+    for (uint8_t c = 0; c < 16; c++) {
+      uint8_t r = eqNextRand();
+      uint8_t val = 1;
+      uint8_t wave = ((c + phase) & 3) == 0 ? 3 : 0;
+      if (c == 0 || c == 15) {
+        val = (uint8_t)(2 + (r % 8));
+      } else if (c <= 6) {
+        val = (uint8_t)(5 + (r % 12) + (wave > 0 ? 1 : 0));
+      } else if (c <= 11) {
+        val = (uint8_t)(3 + (r % 11) + wave);
+      } else {
+        val = (uint8_t)(1 + (r % 11) + wave);
+      }
+      if (val > 16)
+        val = 16;
+      eqTarget[c] = val;
+    }
+  }
+
+  uint8_t r0[16];
+  uint8_t r1[16];
+  for (uint8_t c = 0; c < 16; c++) {
+    if (eqCur[c] < eqTarget[c]) {
+      eqCur[c] = (eqCur[c] + 2 <= eqTarget[c]) ? (uint8_t)(eqCur[c] + 2)
+                                               : eqTarget[c];
+    } else if (eqCur[c] > 0) {
+      eqCur[c]--;
+    }
+    uint8_t h = eqCur[c];
+    uint8_t b = (h >= 8) ? 8 : h;
+    uint8_t t = (h > 8) ? (uint8_t)(h - 8) : 0;
+    r1[c] = (b == 0) ? (uint8_t)' ' : ((b == 8) ? (uint8_t)0xFF : b);
+    r0[c] = (t == 0) ? (uint8_t)' ' : ((t == 8) ? (uint8_t)0xFF : t);
+  }
+  writeLCDRawRow(0, r0);
+  writeLCDRawRow(1, r1);
+}
+
+void renderRaceRpmPage() {
+  loadRpmCharset();
+  long maxR = (gameMaxRPM > 500) ? (long)gameMaxRPM : 8000L;
+  long curR = (gameRPM > 0) ? (long)gameRPM : 0L;
+  if (curR > maxR)
+    curR = maxR;
+
+  bool redline = (curR * 100L >= maxR * 96L);
+  if (redline && (((millis() / 120UL) & 1UL) != 0)) {
+    writeLCDRow_P(0, F(" >> SHIFT UP << "));
+  } else {
+    uint8_t totalPx = (uint8_t)((curR * 80L) / maxR);
+    uint8_t fullChars = totalPx / 5;
+    uint8_t remPx = totalPx % 5;
+    uint8_t r0[16];
+    for (uint8_t c = 0; c < 16; c++) {
+      if (c < fullChars)
+        r0[c] = 5;
+      else if (c == fullChars && remPx > 0)
+        r0[c] = remPx;
+      else
+        r0[c] = 6;
+    }
+    writeLCDRawRow(0, r0);
+  }
+
+  char row1[17];
+  snprintf(row1, sizeof(row1), "G%-2s %3skm %5d", gameGear, gameSpd, gameRPM);
+  writeLCDRow(1, row1);
 }
 
 void writeLCDRow_P(uint8_t row, const __FlashStringHelper *ftext) {
@@ -635,8 +698,7 @@ void updateLCD() {
 
   // Dedicated WINDOWS MODE (works both in-game and out-of-game)
   if (activeMode == MODE_WINDOWS) {
-    writeLCDRow_P(0, F("  WINDOWS MODE  "));
-    writeLCDRow_P(1, F("VOL / PLAY / TRK"));
+    renderWindowsEq();
     return;
   }
 
@@ -745,6 +807,8 @@ void updateLCD() {
   } else if (raceScreenPage == 4) {
     writeLCDRow(0, "DELTA BEST:");
     writeLCDRow(1, lapDelta);
+  } else if (raceScreenPage == 5) {
+    renderRaceRpmPage();
   }
 }
 
@@ -785,6 +849,10 @@ bool isModifierStillNeeded(uint8_t modBit) {
     return true;
   if (slotUsesModifier(heldBtnSlot, modBit))
     return true;
+  for (uint8_t i = 0; i < EXT_INPUT_COUNT; i++) {
+    if (slotUsesModifier(extHeldSlot[i], modBit))
+      return true;
+  }
   return false;
 }
 
@@ -884,7 +952,7 @@ void executeInternal(uint8_t internalCode) {
   case INT_PAGE_NEXT:
     activeMode = MODE_DRIVE;
     raceScreenPage++;
-    if (raceScreenPage > 4)
+    if (raceScreenPage > 5)
       raceScreenPage = 0;
     updateLCD();
     break;
@@ -892,7 +960,7 @@ void executeInternal(uint8_t internalCode) {
     activeMode = MODE_DRIVE;
     raceScreenPage--;
     if (raceScreenPage < 0)
-      raceScreenPage = 4;
+      raceScreenPage = 5;
     updateLCD();
     break;
   case INT_MODE_NEXT:
@@ -968,6 +1036,12 @@ void stopHold(int8_t &heldSlot) {
     releaseModifiersSafely(b.modifiers);
   } else if (b.type == ACT_GAMEPAD && b.code >= 1 && b.code <= 32) {
     Gamepad.releaseButton(b.code);
+  }
+}
+
+void stopAllExtHolds() {
+  for (uint8_t i = 0; i < EXT_INPUT_COUNT; i++) {
+    stopHold(extHeldSlot[i]);
   }
 }
 
@@ -1059,7 +1133,7 @@ void printConfigLine(uint8_t idx) {
 
 void handleCommand(char *line) {
   if (strcmp(line, "$PING") == 0) {
-    Serial.println(F("OK:IDRIVE:V2:SLOTS=30"));
+    Serial.println(F("OK:IDRIVE:V2:SLOTS=36"));
     return;
   }
 
@@ -1077,6 +1151,22 @@ void handleCommand(char *line) {
       Serial.print(F("DRIVE"));
     Serial.print(F(",USB="));
     Serial.println(usbHostActive ? 1 : 0);
+    return;
+  }
+
+  if (strcmp(line, "$PINS") == 0) {
+    Serial.print(F("PINS:D6="));
+    Serial.print(digitalRead(6));
+    Serial.print(F(",D7="));
+    Serial.print(digitalRead(7));
+    Serial.print(F(",D8="));
+    Serial.print(digitalRead(8));
+    Serial.print(F(",A0="));
+    Serial.print(digitalRead(A0));
+    Serial.print(F(",A1="));
+    Serial.print(digitalRead(A1));
+    Serial.print(F(",A2="));
+    Serial.println(digitalRead(A2));
     return;
   }
 
@@ -1242,6 +1332,7 @@ void handleCommand(char *line) {
   if (strcmp(line, "$RESET") == 0) {
     stopHold(heldStickSlot);
     stopHold(heldBtnSlot);
+    stopAllExtHolds();
     loadDefaultConfig();
     writeDefaultMsgsToEEPROM();
     saveConfig();
@@ -1311,6 +1402,7 @@ void handleCommand(char *line) {
 
     stopHold(heldStickSlot);
     stopHold(heldBtnSlot);
+    stopAllExtHolds();
 
     bindings[idx].type = (uint8_t)atoi(tTok);
     bindings[idx].modifiers = (uint8_t)atoi(mTok);
@@ -1548,7 +1640,94 @@ void sendIDriveLight(bool on) {
   CAN0.sendMsgBuf(0x202, 0, 2, lightMsg);
 }
 
+void detachUsbHardware() {
+#if defined(USBCON)
+  UDIEN = 0;
+  UDCON |= (1 << DETACH); // Disconnect D+ pull-up
+  USBCON = (1 << FRZCLK); // Freeze USB clock & disable USB controller/OTG pad
+  PLLCSR &= ~(1 << PLLE); // Disable USB PLL
+#ifdef TXLED0
+  TXLED0;
+#endif
+#ifdef RXLED0
+  RXLED0;
+#endif
+#endif
+}
+
+void attachUsbHardware() {
+#if defined(USBCON)
+  USBDevice.attach();
+#endif
+}
+
+void clearLcdCompletely() {
+  lcd.noBacklight();
+  lcd.clear();
+  lcd.noDisplay();
+  prevRow[0][0] = '\0';
+  prevRow[1][0] = '\0';
+  loadedCharset = 0;
+  backlightOn = false;
+  flashPhaseOn = true;
+}
+
+void resetRuntimeStateForShutdown() {
+  for (uint8_t i = 0; i < 4; i++) {
+    activeTaps[i].active = false;
+  }
+  isSimHubConnected = false;
+  isGameRunning = false;
+  gamePit = 0;
+  gameRPM = 0;
+  navPressed = false;
+  navLongFired = false;
+  stickLatchedDir = 0;
+  modeBlinkUntil = 0;
+  pitFlashPreviewUntil = 0;
+  messageTimer = 0;
+  wakeUntil = 0;
+  serialLen = 0;
+  serialOverflow = false;
+  seenUsbFrame = false;
+  usbHostActive = false;
+  waitingUsbReattach = false;
+}
+
+void enterManualUsbKill(bool sendHidRelease) {
+  if (sendHidRelease) {
+    stopHold(heldStickSlot);
+    stopHold(heldBtnSlot);
+    stopAllExtHolds();
+    Keyboard.releaseAll();
+    Gamepad.releaseAll();
+    if (mediaActive) {
+      mediaActive = false;
+      Media.release();
+    }
+    delay(15);
+  }
+  resetRuntimeStateForShutdown();
+  manualUsbKill = true;
+  inUsbSleep = true;
+  sendIDriveLight(false);
+  clearLcdCompletely();
+  detachUsbHardware();
+}
+
+void exitManualUsbKill(unsigned long now) {
+  manualUsbKill = false;
+  seenUsbFrame = false;
+  waitingUsbReattach = true;
+  usbReattachStartedMs = now;
+  attachUsbHardware();
+}
+
 bool detectUsbHostActive(unsigned long now) {
+  if (manualUsbKill) {
+    seenUsbFrame = false;
+    return false;
+  }
 #if defined(USBCON)
   bool vbusOk = (USBSTA & (1 << VBUS)) != 0;
   bool hostReady = vbusOk && USBDevice.configured() && !USBDevice.isSuspended();
@@ -1672,13 +1851,94 @@ void pollCAN() {
 }
 
 // -----------------------------------------------------------
+// EXTERNAL SWITCHES (D6/D7/D8) & BUTTONS (A0/A1/A2)
+// -----------------------------------------------------------
+void initExternalInputs() {
+  for (uint8_t i = 0; i < EXT_INPUT_COUNT; i++) {
+    pinMode(EXT_PINS[i], INPUT_PULLUP);
+  }
+  delay(5);
+  unsigned long now = millis();
+  for (uint8_t i = 0; i < EXT_INPUT_COUNT; i++) {
+    uint8_t raw = (uint8_t)digitalRead(EXT_PINS[i]);
+    extLastRaw[i] = raw;
+    extStableState[i] = raw;
+    extLastChangeMs[i] = now;
+    extHeldSlot[i] = -1;
+  }
+}
+
+void pollExternalInputs(unsigned long now) {
+  for (uint8_t i = 0; i < EXT_INPUT_COUNT; i++) {
+    uint8_t raw = (uint8_t)digitalRead(EXT_PINS[i]);
+    if (raw != extLastRaw[i]) {
+      extLastRaw[i] = raw;
+      extLastChangeMs[i] = now;
+    }
+    if ((now - extLastChangeMs[i]) >= EXT_DEBOUNCE_MS &&
+        raw != extStableState[i]) {
+      extStableState[i] = raw;
+      if (i == EXT_USB_KILL_INDEX) {
+        if (raw == HIGH) {
+          if (!manualUsbKill) {
+            enterManualUsbKill(true);
+          }
+        } else {
+          if (manualUsbKill) {
+            exitManualUsbKill(now);
+          }
+        }
+        continue;
+      }
+      if (manualUsbKill || inUsbSleep) {
+        continue;
+      }
+      wakeUntil = now + 5000UL;
+      uint8_t slot = (uint8_t)(SLOT_EXT_SW1 + i);
+      const ActionBinding &b = bindings[slot];
+      if (raw == LOW) {
+        executeSlotPress(slot, extHeldSlot[i]);
+      } else {
+        stopHold(extHeldSlot[i]);
+        if (!(b.flags & FLAG_HOLD) && (b.flags & FLAG_BOTH_EDGES) &&
+            b.type != ACT_NONE) {
+          if (monitorEnabled) {
+            Serial.print(F("EVT:"));
+            Serial.println(slot);
+          }
+          triggerSlotTap(slot);
+        }
+      }
+    }
+  }
+}
+
+// -----------------------------------------------------------
 // SETUP & MAIN LOOP
 // -----------------------------------------------------------
 void setup() {
   Serial.begin(115200);
   loadConfig();
+  initExternalInputs();
+
+  bool bootKill = (extStableState[EXT_USB_KILL_INDEX] == HIGH);
+  if (bootKill) {
+    manualUsbKill = true;
+    inUsbSleep = true;
+    detachUsbHardware();
+  }
 
   lcd.begin(16, 2);
+  if (bootKill) {
+    clearLcdCompletely();
+    if (CAN0.begin(MCP_ANY, CAN_500KBPS, MCP_16MHZ) != CAN_OK) {
+      CAN0.begin(MCP_ANY, CAN_500KBPS, MCP_8MHZ);
+    }
+    CAN0.setMode(MCP_NORMAL);
+    sendIDriveLight(false);
+    return;
+  }
+
 #if defined(USBCON)
   bool initialVbus = (USBSTA & (1 << VBUS)) != 0;
 #else
@@ -1686,6 +1946,7 @@ void setup() {
 #endif
   bool initialSleep = (extraSettings.usbSleep == 1 && !initialVbus);
   if (!initialSleep) {
+    lcd.display();
     lcd.backlight();
     backlightOn = true;
     CustomMsg bootMsg;
@@ -1694,8 +1955,7 @@ void setup() {
     writeLCDRow(1, bootMsg.l2);
     delay(1200);
   } else {
-    lcd.noBacklight();
-    backlightOn = false;
+    clearLcdCompletely();
   }
 
   Keyboard.begin();
@@ -1713,29 +1973,51 @@ void setup() {
     byte keepAlive[] = {0x63};
     CAN0.sendMsgBuf(0x563, 0, 1, keepAlive);
     sendIDriveLight(true);
+    lcd.display();
     updateLCD();
   } else {
     sendIDriveLight(false);
-    lcd.noBacklight();
-    backlightOn = false;
+    clearLcdCompletely();
   }
 }
 
 void loop() {
-  pollSerial();
-  updateActiveTaps();
+  if (!manualUsbKill && !waitingUsbReattach) {
+    pollSerial();
+    updateActiveTaps();
+  }
 
   unsigned long now = millis();
+  if (!manualUsbKill && waitingUsbReattach) {
+#if defined(USBCON)
+    bool usbReady = USBDevice.configured();
+#else
+    bool usbReady = true;
+#endif
+    if (usbReady || (now - usbReattachStartedMs >= 2500UL)) {
+      waitingUsbReattach = false;
+      if (usbReady) {
+        Keyboard.begin();
+        Gamepad.begin();
+        Media.begin();
+      }
+    }
+  }
+
   usbHostActive = detectUsbHostActive(now);
-  bool nowUsbSleep = (extraSettings.usbSleep == 1 && !usbHostActive);
+  bool nowUsbSleep = manualUsbKill || waitingUsbReattach ||
+                     (extraSettings.usbSleep == 1 && !usbHostActive);
   if (nowUsbSleep != inUsbSleep) {
     inUsbSleep = nowUsbSleep;
     if (inUsbSleep) {
-      stopHold(heldStickSlot);
-      stopHold(heldBtnSlot);
-      if (mediaActive) {
-        mediaActive = false;
-        Media.release();
+      if (!manualUsbKill && !waitingUsbReattach) {
+        stopHold(heldStickSlot);
+        stopHold(heldBtnSlot);
+        stopAllExtHolds();
+        if (mediaActive) {
+          mediaActive = false;
+          Media.release();
+        }
       }
       isSimHubConnected = false;
       isGameRunning = false;
@@ -1747,21 +2029,22 @@ void loop() {
       messageTimer = 0;
       wakeUntil = 0;
       sendIDriveLight(false);
-      lcd.noBacklight();
-      backlightOn = false;
+      clearLcdCompletely();
     } else {
       byte keepAlive[] = {0x63};
       CAN0.sendMsgBuf(0x563, 0, 1, keepAlive);
       sendIDriveLight(true);
       lastKeepAlive = now;
       wakeUntil = now + 5000UL;
+      lcd.display();
       lcd.backlight();
       backlightOn = true;
       updateLCD();
     }
   }
 
-  if (mediaActive && (long)(now - mediaReleaseAt) >= 0) {
+  if (!manualUsbKill && !waitingUsbReattach && mediaActive &&
+      (long)(now - mediaReleaseAt) >= 0) {
     mediaActive = false;
     Media.release();
   }
@@ -1825,7 +2108,8 @@ void loop() {
       wakeUntil = 0;
 
     bool shouldSleep = (!isSimHubConnected && extraSettings.idleSleep == 1 &&
-                        !inPitMenu && !msgActive && !wakeActive);
+                        !inPitMenu && !msgActive && !wakeActive &&
+                        activeMode != MODE_WINDOWS);
 
     if (shouldFlash) {
       if (now - lastFlashTime >= flashInterval) {
@@ -1868,16 +2152,22 @@ void loop() {
 
   // Periodic LCD refresh
   static unsigned long lastRefresh = 0;
-  if (!inUsbSleep && (now - lastRefresh >= 150UL)) {
+  bool animActive = (activeMode == MODE_WINDOWS) ||
+                    (activeMode == MODE_DRIVE && isSimHubConnected &&
+                     isGameRunning && gamePit == 0 && raceScreenPage == 5);
+  unsigned long refreshMs = animActive ? 65UL : 150UL;
+  if (!inUsbSleep && (now - lastRefresh >= refreshMs)) {
     lastRefresh = now;
     updateLCD();
   }
 
   // Long hold: NAV Button -> Ignition / Long Slot
-  if (navPressed && !navLongFired && (now - navPressTime >= HOLD_THRESHOLD_MS)) {
+  if (!inUsbSleep && navPressed && !navLongFired &&
+      (now - navPressTime >= HOLD_THRESHOLD_MS)) {
     navLongFired = true;
     executeSlotPress(SLOT_BTN_NAV_LONG, heldBtnSlot);
   }
 
   pollCAN();
+  pollExternalInputs(now);
 }
